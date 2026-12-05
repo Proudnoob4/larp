@@ -1449,6 +1449,7 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
@@ -9151,6 +9152,15 @@ impl Host {
             // back without stopped lists on this host.
             let crumbs = match dred.GetAutoBreadcrumbsOutput() {
                 Ok(crumbs) => crumbs,
+                // Without the settings the runtime answers DXGI_ERROR_UNSUPPORTED
+                // (0x887A0004), which reads like the removal's reason: it is not.
+                Err(_) if !dred_on() => {
+                    text.push_str(
+                        "; no breadcrumbs: device-removed data is off (LARP_D3D12_DRED=1 records the command \
+                         each list stopped at and the faulting address)",
+                    );
+                    return text;
+                }
                 Err(e) => {
                     text.push_str(&format!("; no breadcrumbs ({e})"));
                     return text;
