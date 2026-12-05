@@ -70,6 +70,35 @@ The 10:46 run (60 fps cap, diagnostics off) gives the baseline:
 - The title's threads already run on the P-cores: placement's default, `LARP_CORES=fast`, is
   confirmed in `play.log`.
 
+## Run of 12:29-13:17 (60 fps cap, diagnostics off, the NVIDIA setting on)
+
+- **It ran 47 minutes with no device loss.** The 4 earlier runs without the setting lost the device
+  after about 3-7 minutes. The user called it "very good". It ended at 13:16:46 with exit
+  `0x80000003`.
+- **The end was the title's own watchdog.**
+  - At 13:16:14, frames stopped. No thread of ours was waiting, paging was low, and the GPU was at
+    0%.
+  - 32 s later, a title thread from the same code as the sleeping watchdog thread
+    (title+0x2215b0b / +0x2215c35, started at +0x2215ea0) wrote to address 0, and Breakpad
+    reported it.
+  - The stack dump would have come at 60 s, too late. `launch.ps1` now sets `LARP_STALL_S=8`
+    (dump at 24 s).
+- **Memory:** sampled every 5 s (`logs\sampler-20261205-122314.csv`).
+  - larp's private memory had a median of 31 GB and a maximum of 36 GB. Its working set was about
+    13 GB.
+  - Free RAM had a median of 2.1 GB.
+  - Hard faults had a median of 2,249/s, with 242 of 463 samples above 2,000/s and a peak of
+    108,735/s.
+  - This paging fits the audio stutter the user heard. Other programs hold about 15 GB with the
+    game closed.
+- **GPU:** utilization had a median of 92%, and VRAM was 14.1 of 15 GB. The log's "ms on the GPU"
+  figure does not show this load.
+- **The user's bugs:**
+  - Audio stutters from about halfway through.
+  - Boxy visual glitches on the first package-collecting mission and a few other objects.
+- **The user's direction:** a stable 30 fps first, then work up and fix the bugs. `frame_rate = 30`
+  is set.
+
 ## Next
 
 1. **Crash A/B.** Run at 60 fps with diagnostics off and the setting on. The setting is the only
