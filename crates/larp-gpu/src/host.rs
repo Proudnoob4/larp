@@ -1437,7 +1437,7 @@ fn create() -> windows::core::Result<Host> {
         }
         // Device-removed data (the command that faulted, the faulting
         // address), read when the device is removed.
-        if dred_on() {
+        if dred_settings_on() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
@@ -2195,7 +2195,22 @@ fn record_twin_copy(
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    *ON.get_or_init(|| std::env::var("LARP_D3D12_DRED").map_or_else(|e| matches!(e, std::env::VarError::NotUnicode(_)), |v| v != "0" && !v.eq_ignore_ascii_case("off")))
+}
+
+/// Whether the runtime's own device-removed settings (auto-breadcrumbs, page
+/// fault data) are turned on before the device is made: with
+/// [`dred_on`], and by default otherwise, so that a removal in a plain run
+/// reports the lists' progress and the faulting address (without them
+/// `GetAutoBreadcrumbsOutput` answers DXGI_ERROR_UNSUPPORTED, 0x887A0004).
+/// `LARP_D3D12_DRED=0` or `off` leaves them off; with Aftermath wanted they
+/// are left to it.
+fn dred_settings_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_D3D12_DRED").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off"));
+        dred_on() || (!off && !aftermath_wanted())
+    })
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
