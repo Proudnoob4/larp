@@ -760,6 +760,46 @@ impl View {
     }
 }
 
+/// Whether Streamline is given the title's camera (its pose and clip-to-clip
+/// matrices), as before larpcity/larp#554: `LARP_SL_CAMERA=title`. Unset or
+/// anything else leaves the camera's motion to the motion vectors.
+fn sl_title_camera() -> bool {
+    static TITLE: OnceLock<bool> = OnceLock::new();
+    *TITLE.get_or_init(|| {
+        let title = std::env::var("LARP_SL_CAMERA").is_ok_and(|v| v.trim().eq_ignore_ascii_case("title"));
+        tracing::info!(
+            camera = if title { "title" } else { "vectors" },
+            "DLSS frame generation (Streamline): {} (LARP_SL_CAMERA)",
+            if title {
+                "the title's camera pose and clip-to-clip matrices"
+            } else {
+                "the camera's motion left to the motion vectors, a neutral camera (larpcity/larp#554)"
+            }
+        );
+        title
+    })
+}
+
+/// A left-handed projection in Streamline's layout (row vectors, rows as
+/// stored) of the view's planes and field of view at the render size's
+/// aspect, depth 0 at the near plane and 1 at the far one or reversed; its
+/// inverse; and that aspect (larpcity/larp#554). `View::of` gives finite
+/// planes with 0 < near < far, so neither inverse term divides by 0.
+fn neutral_projection(view: &View, render: [u32; 2], depth_inverted: bool) -> ([[f32; 4]; 4], [[f32; 4]; 4], f32) {
+    let (near, far) = (f64::from(view.near), f64::from(view.far));
+    let aspect = f64::from(render[0].max(1)) / f64::from(render[1].max(1));
+    let y = 1.0 / (f64::from(view.fov) * 0.5).tan();
+    let x = y / aspect;
+    let (a, b) = if depth_inverted {
+        (near / (near - far), far * near / (far - near))
+    } else {
+        (far / (far - near), -near * far / (far - near))
+    };
+    let to_clip: M4 = [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]];
+    let from_clip: M4 = [[1.0 / x, 0.0, 0.0, 0.0], [0.0, 1.0 / y, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, 1.0, -a / b]];
+    (single(&to_clip), single(&from_clip), aspect as f32)
+}
+
 /// A list of ours and its allocator, and our fence's value behind its
 /// last run.
 struct OwnList {
@@ -1558,14 +1598,32 @@ fn streamline_frame(
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
     let reset = inputs.reset || earlier.is_none();
-    let before = earlier.unwrap_or(view);
-    let [right, up, forward, position] = view.axes();
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
-    constants.view_to_clip = single(&view.to_clip);
-    constants.clip_to_view = single(&view.from_clip);
-    constants.clip_to_prev_clip = single(&view.clip_to_clip_of(&before));
-    constants.prev_clip_to_clip = single(&before.clip_to_clip_of(&view));
+    if sl_title_camera() {
+        let before = earlier.unwrap_or(view);
+        let [right, up, forward, position] = view.axes();
+        constants.view_to_clip = single(&view.to_clip);
+        constants.clip_to_view = single(&view.from_clip);
+        constants.clip_to_prev_clip = single(&view.clip_to_clip_of(&before));
+        constants.prev_clip_to_clip = single(&before.clip_to_clip_of(&view));
+        constants.position = position;
+        constants.up = up;
+        constants.right = right;
+        constants.forward = forward;
+        constants.aspect = view.aspect;
+    } else {
+        // The camera's motion is left to the motion vectors, which carry it
+        // (`camera_motion_included`): the clip-to-clip matrices stay the
+        // identity and the camera stands at the origin (the defaults), with
+        // a neutral projection, as Darner gives them (larpcity/larp#554).
+        // The title's camera here ghosted object edges and the glow around
+        // lights in the generated frames.
+        let (to_clip, from_clip, aspect) = neutral_projection(&view, inputs.render, inputs.depth_inverted);
+        constants.view_to_clip = to_clip;
+        constants.clip_to_view = from_clip;
+        constants.aspect = aspect;
+    }
     constants.jitter = inputs.jitter;
     // Streamline wants the vectors normalised (a screen's width is 1): the
     // upscaler's scale (to pixels of the vectors' texture) over that size,
@@ -1574,14 +1632,9 @@ fn streamline_frame(
         scale(inputs.vectors_scale[0]) / inputs.vectors_size[0].max(1) as f32,
         scale(inputs.vectors_scale[1]) / inputs.vectors_size[1].max(1) as f32,
     ];
-    constants.position = position;
-    constants.up = up;
-    constants.right = right;
-    constants.forward = forward;
     constants.near = view.near;
     constants.far = view.far;
     constants.fov = view.fov;
-    constants.aspect = view.aspect;
     constants.depth_inverted = u8::from(inputs.depth_inverted);
     constants.camera_motion_included = 1;
     constants.motion_vectors_3d = 0;
@@ -1805,4 +1858,39 @@ pub(crate) fn report(frames: f64) {
         FEATURES.load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(near: f32, far: f32, fov: f32) -> View {
+        let identity: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        View { to_world: identity, from_world: identity, to_clip: identity, from_clip: identity, near, far, fov, aspect: 1.0 }
+    }
+
+    /// A row vector times a matrix stored by rows, as Streamline takes them.
+    fn apply(v: [f64; 4], m: &[[f32; 4]; 4]) -> [f64; 4] {
+        [0, 1, 2, 3].map(|j| (0..4).map(|i| v[i] * f64::from(m[i][j])).sum())
+    }
+
+    #[test]
+    fn neutral_projection_maps_the_planes_and_inverts() {
+        for inverted in [false, true] {
+            let (to_clip, from_clip, aspect) = neutral_projection(&view(0.1, 5000.0, 1.0), [1707, 960], inverted);
+            assert!((f64::from(aspect) - 1707.0 / 960.0).abs() < 1e-6);
+            let depth = |z: f64| {
+                let c = apply([0.0, 0.0, z, 1.0], &to_clip);
+                c[2] / c[3]
+            };
+            let (want_near, want_far) = if inverted { (1.0, 0.0) } else { (0.0, 1.0) };
+            assert!((depth(0.1) - want_near).abs() < 1e-4, "inverted {inverted}: near at {}", depth(0.1));
+            assert!((depth(5000.0) - want_far).abs() < 1e-4, "inverted {inverted}: far at {}", depth(5000.0));
+            let p = [3.0, -2.0, 40.0, 1.0];
+            let back = apply(apply(p, &to_clip), &from_clip);
+            for i in 0..4 {
+                assert!((back[i] / back[3] - p[i]).abs() < 1e-3 * p[i].abs().max(1.0), "inverted {inverted}: {back:?}");
+            }
+        }
+    }
 }
