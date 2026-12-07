@@ -13318,6 +13318,7 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::dlssnr::before_resize();
             // (`LARP_PRESENT_QUEUE=1`: the present queue's presents too.)
             presentq::idle(self);
             // SAFETY: no back buffer is held; every submission was waited for.

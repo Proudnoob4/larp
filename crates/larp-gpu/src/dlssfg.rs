@@ -1663,9 +1663,17 @@ fn streamline_frame(
     // A change of the render, motion-vector or window size restarts DLSS-G's
     // history, as a gap does (larpcity/larp#590).
     static SL_SIZES: Mutex<Option<[[u32; 2]; 3]>> = Mutex::new(None);
+    static SL_LAST_NR: AtomicBool = AtomicBool::new(false);
+    static SL_LAST_PRESENT: Mutex<Option<Instant>> = Mutex::new(None);
     let sizes = [inputs.render, inputs.vectors_size, window];
     let resized = held(&SL_SIZES).replace(sizes) != Some(sizes);
-    let reset = inputs.reset || earlier.is_none() || resized;
+    let nr_now = crate::dlssnr::active();
+    let nr_toggled = SL_LAST_NR.swap(nr_now, Relaxed) != nr_now;
+    let now = Instant::now();
+    let gap = held(&SL_LAST_PRESENT)
+        .replace(now)
+        .is_some_and(|t| now.saturating_duration_since(t) > std::time::Duration::from_millis(100));
+    let reset = inputs.reset || earlier.is_none() || resized || nr_toggled || gap;
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
     if sl_title_camera() {

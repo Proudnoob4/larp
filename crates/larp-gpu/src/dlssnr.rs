@@ -352,6 +352,8 @@ struct Session {
     timer: Option<timing::GpuTimer>,
     next_out: usize,
     last_eval_epoch: u64,
+    last_had_guides: bool,
+    last_eval_at: Option<Instant>,
     last_log: Instant,
     failures: u32,
 }
@@ -570,9 +572,20 @@ pub(crate) fn apply(
         timer: host.graphics_timestamp_frequency().and_then(|f| timing::GpuTimer::new(&host.device, f)),
         next_out: 0,
         last_eval_epoch: eval_epoch,
+        last_had_guides: false,
+        last_eval_at: None,
         last_log: Instant::now(),
         failures: 0,
     });
+
+    // Skip menu / Alt-Tab / loading frames that lack real depth+motion guides
+    // when guide buffers are enabled, so dummy 64x64 zero guides never corrupt
+    // openNR's temporal history. Next gameplay frame with guides pulses Reset=1.
+    let wants_guides = cfg.depth_mode != DepthMode::Off || cfg.mvec_mode != MvecMode::Off;
+    if wants_guides && guides.is_none() {
+        session.last_had_guides = false;
+        return None;
+    }
 
     if session.runtime.is_none() {
         if session.init_failed {
@@ -645,10 +658,19 @@ pub(crate) fn apply(
 
     let out_slot = session.next_out % 2;
     session.next_out = session.next_out.wrapping_add(1);
+    let now = Instant::now();
+    let had_guides = guides.is_some();
+    let stalled = session
+        .last_eval_at
+        .is_none_or(|t| now.saturating_duration_since(t) > std::time::Duration::from_millis(100));
     let reset = force_reset
         || session.last_eval_epoch != eval_epoch
+        || had_guides != session.last_had_guides
+        || stalled
         || guides.is_some_and(|g| g.reset);
     session.last_eval_epoch = eval_epoch;
+    session.last_had_guides = had_guides;
+    session.last_eval_at = Some(now);
 
     let timer_slot = session.timer.as_mut().map(|t| t.begin(list));
     let delta_uav = session.timer.as_ref().map(|t| t.delta_uav().clone());
