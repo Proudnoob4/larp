@@ -94,8 +94,8 @@ use windows::core::Interface;
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (a 6x rate).
+const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -194,10 +194,16 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 static DLSS_MOST: AtomicU32 = AtomicU32::new(0);
 
 /// `offered`, what [`prepare`] found for `generator`, or for DLSS what
-/// Streamline has said since.
+/// Streamline has said since, with built-in MFG unlocker applied dynamically.
 fn most_now(generator: Generator, offered: u32) -> u32 {
-    match (generator, DLSS_MOST.load(Relaxed)) {
-        (Generator::Dlss, said) if said != 0 => said.min(MOST_GENERATED),
+    match generator {
+        Generator::Dlss => {
+            let native = match DLSS_MOST.load(Relaxed) {
+                0 => offered,
+                said => said,
+            };
+            crate::mfg::effective_max_generated(native).clamp(1, MOST_GENERATED)
+        }
         _ => offered,
     }
 }
@@ -368,14 +374,18 @@ pub fn prepare() -> Vec<String> {
             .clone();
         let name = generator.name();
         lines.push(match found {
-            Ok(most) => format!(
-                "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
-                most + 1,
-                match generator {
-                    Generator::Dlss => String::new(),
-                    Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
-                }
-            ),
+            Ok(raw_most) => {
+                let most = most_now(generator, raw_most);
+                format!(
+                    "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
+                    most + 1,
+                    match generator {
+                        Generator::Dlss => crate::mfg::status_note()
+                            .map_or_else(String::new, |note| format!(" ({note})")),
+                        Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
+                    }
+                )
+            }
             Err(why) => format!("frame generation by {name} not there: {why}"),
         });
     }
@@ -402,6 +412,7 @@ fn available_dlss() -> Result<u32, String> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
+    crate::mfg::try_unlock_loaded_providers();
     // One until Streamline says more ([`DLSS_MOST`]).
     Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
 }
@@ -1707,7 +1718,15 @@ fn streamline_frame(
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
-    crate::streamline::dlssg(true, count);
+    if !crate::mfg::gate_patched() {
+        crate::mfg::try_unlock_loaded_providers();
+    }
+    if !crate::streamline::dlssg(true, count) && count > 1 {
+        crate::streamline::dlssg(true, 1);
+    }
+    if !crate::mfg::gate_patched() {
+        crate::mfg::try_unlock_loaded_providers();
+    }
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(count), Relaxed);

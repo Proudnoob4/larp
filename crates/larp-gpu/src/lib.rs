@@ -26,6 +26,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 pub mod nvprofile;
+pub mod mfg;
 mod pix;
 mod made;
 mod heaps;
