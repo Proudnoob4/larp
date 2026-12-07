@@ -230,7 +230,10 @@ pub(crate) fn behind(
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
-    if kept.is_empty() && buffer_copies.is_empty() {
+    // `LARP_ALIAS_SHARE=verify`: the alias pool's mirrors and byte compares
+    // (`crate::poolheap::bytes`), at the end of the same list.
+    let alias = crate::poolheap::bytes::behind(runs);
+    if kept.is_empty() && buffer_copies.is_empty() && alias.is_none() {
         return None;
     }
     let frame = crate::frame::current();
@@ -246,7 +249,16 @@ pub(crate) fn behind(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
+    // `LARP_COMPUTE_WAITS` (`crate::computegate`): behind a compute-type
+    // list the copies may go on a compute-type list too (no split onto the
+    // graphics queue) where every texture copied is in layouts a compute
+    // list may name and the alias pool's work is not with them.
+    let watch = crate::computegate::waits_watch() && last.compute_typed();
+    let mut layouts_legal = true;
     for copy in &sources {
+        if watch && !crate::barriers::compute_layouts(copy) {
+            layouts_legal = false;
+        }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
@@ -254,18 +266,34 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
-    let list = last.record_behind(|list| {
+    let legal = watch && {
+        // (Must be zero: layouts a compute list may name bracketed to one
+        // it may not.)
+        let bracketed = crate::barriers::compute_barriers(&to) && crate::barriers::compute_barriers(&from);
+        crate::computegate::behind_decided(layouts_legal, bracketed, alias.is_some());
+        layouts_legal && bracketed && alias.is_none()
+    };
+    let list = last.record_behind(legal, |list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
         buffers::record(list, &kept);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
+        if let Some(alias) = &alias {
+            alias.record(list);
+        }
     });
     let Some(list) = list else {
         buffers::not_recorded(&kept);
         readbacks::not_recorded(&buffer_copies);
+        if let Some(alias) = alias {
+            crate::poolheap::bytes::not_recorded(alias);
+        }
         return None;
     };
+    if let Some(alias) = alias {
+        crate::poolheap::bytes::recorded(last, alias);
+    }
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {

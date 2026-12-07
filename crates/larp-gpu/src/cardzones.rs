@@ -83,11 +83,24 @@
 //! behind its last timestamp. That last is measured: one
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
+//!
+//! `LARP_CARD_TIMES=all` (any other value set and not 0 is as before): the
+//! sums as above, and also every kind, not the heaviest forty: written each
+//! report to `card-times.csv` in the flight's folder ([`csv_path`]) and
+//! said over the whole run at the exit ([`all_at_exit`]), each with its
+//! stage, its pass where the layer can tell (draws are marked by pipeline
+//! and bound targets: their size and formats, depth only; compute, and
+//! whether its programs trace rays; a full-screen triangle where every
+//! draw of the kind is one non-indexed three-vertex instance), its
+//! programs' hashes, and its draws and dispatches a frame ([`OnList`]'s
+//! counts). The upscaler's evaluate and frame generation's input copies
+//! take marks of their own ([`own_all`]). The frame line's own line keeps
+//! the heaviest forty.
 
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -109,10 +122,25 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// `LARP_CARD_TIMES=all`: every kind, with its pass and counts (module
+/// comment). Implies [`times`].
+#[inline(always)]
+pub(crate) fn all_kinds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| value.trim().eq_ignore_ascii_case("all")))
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || crate::cardmem::frametime::on()
+}
+
+/// `LARP_CARD_FRAME_MS=report` alone (no sums, no profiler connected): a
+/// list takes its first mark and its close only (two timestamps).
+#[inline(always)]
+fn light() -> bool {
+    crate::cardmem::frametime::on() && !times() && !(larp_tracy::ON && larp_tracy::connected())
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -124,7 +152,13 @@ pub(crate) fn draws_by_pipeline() -> bool {
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if times() {
+        4095
+    } else if light() {
+        1
+    } else {
+        255
+    }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -173,6 +207,10 @@ struct Stamps {
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    /// With [`all_kinds`]: the draws, dispatches and marked work of the
+    /// stretch, and of them the full-screen triangles ([`triangle`]).
+    calls: u32,
+    tris: u32,
 }
 
 #[derive(Default)]
@@ -189,6 +227,8 @@ struct Marks {
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// `LARP_CARD_FRAME_MS`: the frame at the close (`crate::frame::current`).
+    frame: u64,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -200,6 +240,11 @@ pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
+    /// With [`all_kinds`]: calls of [`mark`] since the last mark taken, and
+    /// full-screen triangles drawn ([`triangle`]); the next mark taken or
+    /// the close gives them to the last mark.
+    calls: AtomicU32,
+    tris: AtomicU32,
 }
 
 impl OnList {
@@ -213,6 +258,8 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.calls.store(0, Ordering::Relaxed);
+        self.tris.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
@@ -263,10 +310,17 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     if !on() {
         return;
     }
+    // Light mode: the list's first mark is its only one (no lock after it).
+    if light() && list.zones.key.load(Ordering::Relaxed) != 0 {
+        return;
+    }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
         marked(&list.list, &list.zones, key, scope, name());
+    }
+    if all_kinds() {
+        list.zones.calls.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -274,6 +328,130 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+}
+
+/// [`own`] with [`all_kinds`] only: marks that `LARP_CARD_TIMES=1` does
+/// not take (the upscaler's evaluate, frame generation's input copies).
+#[inline(always)]
+pub(crate) fn own_all(list: &HostList, name: &'static str) {
+    if all_kinds() {
+        own(list, name);
+    }
+}
+
+/// After a draw of `vertices` vertices and `instances` instances (not
+/// indexed) was recorded into `list`: with [`all_kinds`], a full-screen
+/// triangle if it was one instance of three.
+#[inline(always)]
+pub(crate) fn triangle(list: &HostList, vertices: u32, instances: u32) {
+    if vertices == 3 && instances == 1 && all_kinds() {
+        list.zones.tris.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A graphics draw's bound targets, for its kind's pass label with
+/// [`all_kinds`] (`crate::draw`'s `targets_shape`): the first one's size
+/// (the depth texture's with none), how many, their DXGI formats, and the
+/// depth texture's format.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Targets {
+    pub(crate) size: (u64, u32),
+    pub(crate) count: u8,
+    pub(crate) formats: [i32; 8],
+    pub(crate) depth: Option<i32>,
+}
+
+/// What a bind's mark is keyed by ([`mark`]'s `what`): the pipeline, and
+/// with [`all_kinds`] for a draw also its targets (`targets_key`).
+#[inline(always)]
+pub(crate) fn draw_key(p: &crate::pipeline::host::HostPipeline, compute: bool, targets_key: u64) -> u64 {
+    let pso = p.pso.as_raw() as u64;
+    if !compute && all_kinds() { pso ^ targets_key.rotate_left(29) } else { pso }
+}
+
+/// The name of a bind's mark: [`pipeline`]; with [`all_kinds`] followed by
+/// " @ " and the pass label ([`label`]), made once per pipeline and shape
+/// on each thread and kept.
+pub(crate) fn pipeline_at(p: &crate::pipeline::host::HostPipeline, targets: impl FnOnce() -> Targets) -> Cow<'static, str> {
+    if !all_kinds() {
+        return pipeline(p);
+    }
+    thread_local! {
+        static NAMES: RefCell<std::collections::HashMap<(usize, Targets), &'static str>> = RefCell::new(Default::default());
+    }
+    let programs = pipeline(p);
+    let shape = if p.compute { Targets::default() } else { targets() };
+    // (The pipeline's name is made once per pipeline and never freed: its
+    // address names the pipeline for the run.)
+    let key = (programs.as_ptr() as usize, shape);
+    Cow::Borrowed(NAMES.with_borrow_mut(|names| {
+        *names.entry(key).or_insert_with(|| Box::leak(format!("{programs} @ {}", label(p, &shape)).into_boxed_str()))
+    }))
+}
+
+/// A pass label: compute (and whether it traces rays), or mesh or vertex
+/// draws with their targets' size, count and formats, or depth only.
+fn label(p: &crate::pipeline::host::HostPipeline, t: &Targets) -> String {
+    let traces = p.stages.iter().any(|s| s.plan.structures || s.walks_listed || s.heap_structures);
+    let rt = if traces { ", ray traces" } else { "" };
+    if p.compute {
+        return format!("compute{rt}");
+    }
+    let kind = if p.mesh { "mesh" } else { "vertex" };
+    let (w, h) = t.size;
+    let mut text = match (t.count, t.depth) {
+        (0, Some(d)) => format!("{kind}, depth only {w}x{h} {}", format_name(d)),
+        (0, None) => format!("{kind}, no target"),
+        (n, _) => {
+            let formats: Vec<&str> = t.formats.iter().take(usize::from(n).min(8)).map(|&f| format_name(f)).collect();
+            format!("{kind}, {w}x{h} {n} target{} [{}]", if n == 1 { "" } else { "s" }, formats.join("/"))
+        }
+    };
+    if t.count > 0
+        && let Some(d) = t.depth
+    {
+        text.push_str(&format!(" + depth {}", format_name(d)));
+    }
+    text.push_str(rt);
+    text
+}
+
+/// Short names of the DXGI formats render targets and depth take most.
+fn format_name(format: i32) -> &'static str {
+    match format {
+        0 => "unknown",
+        2 => "RGBA32F",
+        9 => "RGBA16_TYPELESS",
+        10 => "RGBA16F",
+        11 => "RGBA16_UNORM",
+        16 => "RG32F",
+        19 => "R32G8X24_TYPELESS",
+        20 => "D32S8",
+        24 => "RGB10A2",
+        26 => "R11G11B10F",
+        27 => "RGBA8_TYPELESS",
+        28 => "RGBA8",
+        29 => "RGBA8_SRGB",
+        34 => "RG16F",
+        35 => "RG16_UNORM",
+        39 => "R32_TYPELESS",
+        40 => "D32",
+        41 => "R32F",
+        42 => "R32_UINT",
+        44 => "R24G8_TYPELESS",
+        45 => "D24S8",
+        49 => "RG8",
+        53 => "R16_TYPELESS",
+        54 => "R16F",
+        55 => "D16",
+        56 => "R16_UNORM",
+        57 => "R16_UINT",
+        61 => "R8",
+        62 => "R8_UINT",
+        87 => "BGRA8",
+        91 => "BGRA8_SRGB",
+        _ => "other",
+    }
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -287,7 +465,7 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = times() || larp_tracy::connected() || crate::cardmem::frametime::on();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -296,7 +474,9 @@ fn marked(
     if !m.on {
         return;
     }
-    if m.marks.len() == limit() {
+    // (A heap made in light mode holds fewer than a later limit asks for:
+    // a profiler connected meanwhile.)
+    if m.marks.len() >= limit() || m.stamps.as_ref().is_some_and(|s| m.marks.len() as u32 + 2 >= s.count) {
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -305,7 +485,19 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    if all_kinds() {
+        counted(zones, &mut m);
+    }
+    m.marks.push(Mark { scope, name, calls: 0, tris: 0 });
+}
+
+/// With [`all_kinds`]: the counts since the last mark taken go to it.
+fn counted(zones: &OnList, m: &mut Marks) {
+    let (calls, tris) = (zones.calls.swap(0, Ordering::Relaxed), zones.tris.swap(0, Ordering::Relaxed));
+    if let Some(last) = m.marks.last_mut() {
+        last.calls = last.calls.saturating_add(calls);
+        last.tris = last.tris.saturating_add(tris);
+    }
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -323,6 +515,9 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
         return;
+    }
+    if all_kinds() {
+        counted(zones, &mut m);
     }
     let Some(stamps) = &m.stamps else {
         return;
@@ -342,6 +537,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
         list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
     }
     (m.closed, m.probed) = (count as usize + 1, probed);
+    m.frame = crate::frame::current();
 }
 
 /// A list's read-back of its timestamps is on the card behind its last
@@ -353,7 +549,7 @@ const PROBE_EVERY: u64 = 8;
 static PROBES: AtomicU64 = AtomicU64::new(0);
 
 /// What the measured read-backs took since the last report, per host queue.
-static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0 }) }; 2];
+static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0, calls: 0, tris: 0 }) }; 2];
 
 /// A list of the layer's own ([`layer`]), one recording of it: its one
 /// mark, the host queue that runs it, and where among its submission's
@@ -629,6 +825,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if crate::cardmem::frametime::on() {
+        crate::cardmem::frametime::landed(queue, m.frame, t[0], t[m.closed - 1]);
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -678,6 +877,9 @@ struct Sum {
     stretches: u64,
     ticks: u64,
     longest: u64,
+    /// With [`all_kinds`]: the marks' counts ([`Mark`]).
+    calls: u64,
+    tris: u64,
 }
 
 /// [`Sum`]s by mark name, per host queue.
@@ -696,6 +898,8 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+        s.calls += u64::from(mark.calls);
+        s.tris += u64::from(mark.tris);
     }
 }
 
@@ -832,6 +1036,9 @@ pub(crate) fn report() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    // `LARP_CARD_TIMES=all`: every kind of both queues ([`kinds_report`]).
+    let every = all_kinds();
+    let mut kinds: Vec<Kind> = Vec::new();
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -857,12 +1064,19 @@ pub(crate) fn report() {
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
         }
+        if every {
+            kinds.extend(sums.iter().map(|(name, s)| Kind::of(queue, name.clone(), s, ms(s.ticks), ms(s.longest))));
+        }
         all.extend(
             sums.into_iter()
                 .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
         );
         let mut gap = |s: Sum, name: String| {
             if s.stretches > 0 {
+                if every {
+                    let bare = name.strip_suffix(tag).filter(|_| !tag.is_empty()).unwrap_or(&name).to_owned();
+                    kinds.push(Kind::of(queue, bare, &s, ms(s.ticks), ms(s.longest)));
+                }
                 all.push((ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), name));
             }
         };
@@ -903,8 +1117,12 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let heaviest: Vec<String> =
+    let mut heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+    if every && all.len() > 40 {
+        // `LARP_CARD_TIMES=all`: the rest are in the file and the exit's lines.
+        heaviest.push(format!("and {} kinds more (all in card-times.csv)", all.len() - 40));
+    }
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
@@ -922,6 +1140,9 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    if every {
+        kinds_report(kinds, frames);
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -932,6 +1153,221 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// One kind of a report's window with [`all_kinds`]: its host queue and
+/// name, and over the window its card ms, stretches, calls and full-screen
+/// triangles, and its longest stretch in ms.
+struct Kind {
+    queue: usize,
+    name: String,
+    ms: f64,
+    stretches: u64,
+    calls: u64,
+    tris: u64,
+    longest: f64,
+}
+
+impl Kind {
+    fn of(queue: usize, name: String, s: &Sum, ms: f64, longest: f64) -> Kind {
+        Kind { queue, name, ms, stretches: s.stretches, calls: s.calls, tris: s.tris, longest }
+    }
+}
+
+/// The run's sums by (queue, kind) for the exit ([`all_at_exit`]), and the
+/// frames they are over.
+static RUN: Mutex<Option<std::collections::HashMap<(usize, String), Kind>>> = Mutex::new(None);
+static RUN_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Report windows written so far, and when the first was.
+static WINDOWS: AtomicU64 = AtomicU64::new(0);
+static FIRST: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// `card-times.csv`: `LARP_CARD_TIMES_CSV` if set, else in the flight's
+/// folder (`LARP_DRIVE_DIR`), else beside the frame CSV
+/// (`LARP_BENCH_CSV`), else in `LARP_DATA_DIR`, else here.
+fn csv_path() -> &'static std::path::Path {
+    static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+        if let Some(path) = var("LARP_CARD_TIMES_CSV") {
+            return path;
+        }
+        let dir = var("LARP_DRIVE_DIR")
+            .or_else(|| var("LARP_BENCH_CSV").or_else(|| var("LARP_FRAME_CSV")).and_then(|p| p.parent().map(Into::into)))
+            .or_else(|| var("LARP_DATA_DIR"))
+            .unwrap_or_default();
+        dir.join("card-times.csv")
+    })
+}
+
+/// The file's columns.
+const CSV_HEADER: &str = "window,elapsed_s,frames,queue,stage,pass,shaders,kind,ms_per_frame,stretches_per_frame,\
+                          calls_per_frame,fullscreen_triangles_per_frame,longest_ms\n";
+
+/// Appends `text` to [`csv_path`] (its header first, at the first write);
+/// the writes of one run are one after another.
+fn csv_write(text: &str) {
+    use std::io::Write;
+    static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if file.is_none() {
+        match std::fs::File::create(csv_path()) {
+            Ok(mut made) => {
+                let _ = made.write_all(CSV_HEADER.as_bytes());
+                tracing::info!(path = %csv_path().display(), "LARP_CARD_TIMES=all: every kind of each report window and of the run in this file");
+                *file = Some(made);
+            }
+            Err(error) => {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(path = %csv_path().display(), %error, "LARP_CARD_TIMES=all: card-times.csv cannot be made");
+                }
+                return;
+            }
+        }
+    }
+    if let Some(f) = file.as_mut() {
+        let _ = f.write_all(text.as_bytes());
+        let _ = f.flush();
+    }
+}
+
+/// A field for the file: quoted, its quotes doubled.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+/// A kind's stage, pass label and programs, from its name ([`pipeline_at`],
+/// [`own`]'s names, [`BETWEEN`]) and its counts.
+fn kind_parts(name: &str, calls: u64, tris: u64) -> (&'static str, String, String) {
+    if let Some((programs, label)) = name.split_once(" @ ") {
+        let stage = if label.starts_with("mesh") {
+            "mesh draws"
+        } else if label.starts_with("vertex") {
+            "draws"
+        } else if label.starts_with("compute") {
+            if label.contains("ray traces") { "compute, ray traces" } else { "compute" }
+        } else {
+            "other"
+        };
+        let mut pass = label.to_owned();
+        if calls > 0 && tris == calls {
+            pass.push_str(", full-screen triangle");
+        } else if tris > 0 {
+            pass.push_str(", some full-screen triangles");
+        }
+        (stage, pass, programs.strip_prefix(DRAWS).unwrap_or(programs).to_owned())
+    } else if name == START {
+        ("list start", name.to_owned(), String::new())
+    } else if name.starts_with("layer: ") {
+        ("layer", name.to_owned(), String::new())
+    } else if name.starts_with(BETWEEN) {
+        ("between lists", name.to_owned(), String::new())
+    } else if let Some(programs) = name.strip_prefix(DRAWS) {
+        ("draws", String::new(), programs.to_owned())
+    } else {
+        ("other", name.to_owned(), String::new())
+    }
+}
+
+/// The rows of `kinds` over `frames` frames, as window `window` at
+/// `elapsed` seconds, heaviest first.
+fn csv_rows(window: &str, elapsed: f64, frames: f64, kinds: &mut [Kind]) -> String {
+    kinds.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+    let mut text = String::with_capacity(kinds.len() * 160);
+    for k in kinds.iter() {
+        let (stage, pass, shaders) = kind_parts(&k.name, k.calls, k.tris);
+        text.push_str(&format!(
+            "{window},{elapsed:.1},{frames:.0},{},{stage},{},{},{},{:.4},{:.2},{:.2},{:.2},{:.3}\n",
+            ["graphics", "compute"][k.queue.min(1)],
+            quoted(&pass),
+            quoted(&shaders),
+            quoted(&k.name),
+            k.ms / frames,
+            k.stretches as f64 / frames,
+            k.calls as f64 / frames,
+            k.tris as f64 / frames,
+            k.longest,
+        ));
+    }
+    text
+}
+
+/// With [`all_kinds`], at each report: every kind of the window to the
+/// file (written on a thread of its own: some 1,700 rows), and into the
+/// run's sums.
+fn kinds_report(mut kinds: Vec<Kind>, frames: f64) {
+    let first = *FIRST.get_or_init(|| {
+        crate::stall::on_exit(all_at_exit);
+        std::time::Instant::now()
+    });
+    let window = WINDOWS.fetch_add(1, Ordering::Relaxed);
+    RUN_FRAMES.fetch_add(frames as u64, Ordering::Relaxed);
+    {
+        let mut run = RUN.lock().unwrap_or_else(|e| e.into_inner());
+        let run = run.get_or_insert_with(Default::default);
+        for k in &kinds {
+            let r = run.entry((k.queue, k.name.clone())).or_insert_with(|| Kind {
+                queue: k.queue,
+                name: k.name.clone(),
+                ms: 0.0,
+                stretches: 0,
+                calls: 0,
+                tris: 0,
+                longest: 0.0,
+            });
+            r.ms += k.ms;
+            r.stretches += k.stretches;
+            r.calls += k.calls;
+            r.tris += k.tris;
+            r.longest = r.longest.max(k.longest);
+        }
+    }
+    let elapsed = first.elapsed().as_secs_f64();
+    let spawned = std::thread::Builder::new()
+        .name("larp-card-times".into())
+        .spawn(move || csv_write(&csv_rows(&window.to_string(), elapsed, frames, &mut kinds)));
+    if spawned.is_err() {
+        tracing::warn!("LARP_CARD_TIMES=all: no thread to write card-times.csv; this window's rows are not written");
+    }
+}
+
+/// At the exit, with [`all_kinds`]: every kind over the whole run, in the
+/// log (fifty a line, heaviest first) and as the file's `run` rows.
+fn all_at_exit() {
+    let frames = RUN_FRAMES.load(Ordering::Relaxed).max(1) as f64;
+    let mut kinds: Vec<Kind> = RUN.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_values().collect();
+    kinds.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+    let total: [f64; 2] = std::array::from_fn(|q| {
+        kinds.iter().filter(|k| k.queue == q && !k.name.starts_with(BETWEEN)).map(|k| k.ms).sum::<f64>() / frames
+    });
+    tracing::info!(
+        "the card's time by what ran (LARP_CARD_TIMES=all), summary at exit over {frames:.0} frames: {} kinds; graphics \
+         queue {:.2} ms a frame in lists, compute queue {:.2}; every kind follows as ms a frame (calls a frame, \
+         stretches a frame) [stage; pass]",
+        kinds.len(),
+        total[0],
+        total[1],
+    );
+    for (i, chunk) in kinds.chunks(50).enumerate() {
+        let text: Vec<String> = chunk
+            .iter()
+            .map(|k| {
+                let (stage, pass, _) = kind_parts(&k.name, k.calls, k.tris);
+                let tag = ["", " (compute queue)"][k.queue.min(1)];
+                format!(
+                    "{}{tag} {:.3} ({:.1}, {:.1}) [{stage}; {pass}]",
+                    k.name,
+                    k.ms / frames,
+                    k.calls as f64 / frames,
+                    k.stretches as f64 / frames
+                )
+            })
+            .collect();
+        tracing::info!("  card time, every kind at exit, part {}: {}", i + 1, text.join("; "));
+    }
+    let elapsed = FIRST.get().map_or(0.0, |f| f.elapsed().as_secs_f64());
+    csv_write(&csv_rows("run", elapsed, frames, &mut kinds));
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];

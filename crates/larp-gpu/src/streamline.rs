@@ -282,7 +282,45 @@ struct ReflexOptions {
     id_thread: u32,
 }
 
+/// `sl::ReflexReport` (one frame of the driver's latency report; times in
+/// the driver's microseconds).
+#[repr(C)]
+struct ReflexReport {
+    base: Base,
+    frame_id: u64,
+    input_sample_time: u64,
+    /// sim start, sim end, render submit start, render submit end, present
+    /// start, present end, driver start, driver end, OS render queue start,
+    /// OS render queue end, GPU render start, GPU render end.
+    times: [u64; 12],
+    gpu_active_render_time_us: u32,
+    gpu_frame_time_us: u32,
+}
+
+/// `sl::ReflexReport2`.
+#[repr(C)]
+struct ReflexReport2 {
+    base: Base,
+    camera_constructed_time: u64,
+    cross_adapter_copy_time_us: u32,
+}
+
+/// `sl::ReflexState` (version 2). The flags are C++ `bool`s, read as bytes.
+#[repr(C)]
+struct ReflexState {
+    base: Base,
+    low_latency_available: u8,
+    latency_report_available: u8,
+    stats_window_message: u32,
+    frame_report: [ReflexReport; 64],
+    flash_indicator_driver_controlled: u8,
+    frame_report2: [ReflexReport2; 64],
+}
+
 const _: () = {
+    assert!(size_of::<ReflexReport>() == 152);
+    assert!(size_of::<ReflexReport2>() == 48);
+    assert!(size_of::<ReflexState>() == 12848);
     assert!(size_of::<Base>() == 32);
     assert!(size_of::<Preferences>() == 144);
     assert!(size_of::<Viewport>() == 40);
@@ -307,6 +345,9 @@ struct Api {
     reflex_set_options: unsafe extern "C" fn(*const ReflexOptions) -> i32,
     reflex_sleep: unsafe extern "C" fn(Token) -> i32,
     pcl_set_marker: unsafe extern "C" fn(u32, Token) -> i32,
+    /// `slGetFeatureFunction`, kept for lookups made only when a switch asks
+    /// (`slReflexGetState`, [`reflex_report`]); set-up never depends on them.
+    feature_function: unsafe extern "C" fn(u32, *const c_char, *mut *mut c_void) -> i32,
 }
 
 // SAFETY: function pointers into a library loaded for the whole run.
@@ -521,6 +562,7 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
                     FEATURE_PCL,
                     c"slPCLSetMarker",
                 )?),
+                feature_function,
             }
         };
         Ok(api)
@@ -817,4 +859,80 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
     said("slDLSSGGetState", result);
     (result == 0).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
+}
+
+/// What `slReflexGetState` gave: whether low latency and the report are
+/// there, and the report's frames with a number, oldest first.
+pub(crate) struct ReflexReportOut {
+    pub low_latency_available: bool,
+    pub report_available: bool,
+    pub frames: Vec<crate::reflex::latency::Frame>,
+}
+
+/// (`LARP_REFLEX_LATENCY=report`, `crate::reflex::latency`) Streamline's
+/// Reflex state with the driver's per-frame latency report. `None` without
+/// Streamline or without `slReflexGetState` in its plugin (looked up at the
+/// first ask, said once); `Err(result)` if the call failed. Streamline says
+/// the call is not thread-safe: made on the presenting thread only.
+pub(crate) fn reflex_report() -> Option<Result<ReflexReportOut, i32>> {
+    type GetState = unsafe extern "C" fn(*mut ReflexState) -> i32;
+    static GET_STATE: OnceLock<Option<GetState>> = OnceLock::new();
+    let api = api()?;
+    let get_state = (*GET_STATE.get_or_init(|| {
+        let mut f = std::ptr::null_mut();
+        // SAFETY: a feature number, a terminated name and the out pointer.
+        let result = unsafe { (api.feature_function)(FEATURE_REFLEX, c"slReflexGetState".as_ptr(), &mut f) };
+        if result != 0 || f.is_null() {
+            tracing::warn!(result, "LARP_REFLEX_LATENCY: Streamline's Reflex plugin has no slReflexGetState; the driver's own call only");
+            None
+        } else {
+            // SAFETY: the plugin's function of that name, signature from `sl_reflex.h`.
+            Some(unsafe { std::mem::transmute::<*mut c_void, GetState>(f) })
+        }
+    }))?;
+    const REPORT: Guid = Guid(0x0d569b37, 0xa1c8, 0x4453, [0xbe, 0x4d, 0x40, 0xf4, 0xde, 0x57, 0x95, 0x2b]);
+    const REPORT2: Guid = Guid(0x68bb0632, 0x5e1c, 0x402b, [0x89, 0x9d, 0xb4, 0x9f, 0x63, 0x3c, 0x56, 0xc2]);
+    let mut state = Box::new(ReflexState {
+        base: Base::new(Guid(0xf0bb5985, 0xdaf9, 0x4728, [0xb2, 0xfd, 0xae, 0x80, 0xa2, 0xbd, 0x79, 0x89]), 2),
+        low_latency_available: 0,
+        latency_report_available: 0,
+        stats_window_message: 0,
+        frame_report: std::array::from_fn(|_| ReflexReport {
+            base: Base::new(REPORT, 1),
+            frame_id: 0,
+            input_sample_time: 0,
+            times: [0; 12],
+            gpu_active_render_time_us: 0,
+            gpu_frame_time_us: 0,
+        }),
+        flash_indicator_driver_controlled: 0,
+        frame_report2: std::array::from_fn(|_| ReflexReport2 {
+            base: Base::new(REPORT2, 1),
+            camera_constructed_time: 0,
+            cross_adapter_copy_time_us: 0,
+        }),
+    });
+    // SAFETY: a state of the SDK's layout (version 2) for it to write.
+    let result = unsafe { get_state(&mut *state) };
+    said("slReflexGetState", result);
+    if result != 0 {
+        return Some(Err(result));
+    }
+    let frames = state
+        .frame_report
+        .iter()
+        .filter(|r| r.frame_id != 0)
+        .map(|r| crate::reflex::latency::Frame {
+            id: r.frame_id,
+            times: r.times,
+            gpu_active_us: r.gpu_active_render_time_us,
+            gpu_frame_us: r.gpu_frame_time_us,
+            fg_us: None,
+        })
+        .collect();
+    Some(Ok(ReflexReportOut {
+        low_latency_available: state.low_latency_available != 0,
+        report_available: state.latency_report_available != 0,
+        frames,
+    }))
 }

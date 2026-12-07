@@ -2,6 +2,9 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+/// `LARP_FRAME_AHEAD`: the title's frame-end wait let go of early.
+pub mod ahead;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -103,6 +106,10 @@ static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`RELEASING`], taken for `by`, its wait counted.
 fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
+    // `LARP_RENDER_LOCKS=report`: try-lock first, a contended take timed.
+    if crate::renderlocks::on() {
+        return crate::renderlocks::release_lock(&RELEASING, by as usize, &RELEASE_WAITED[by as usize]);
+    }
     let waiting = std::time::Instant::now();
     let one = lock(&RELEASING);
     RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -256,8 +263,12 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        // (`LARP_SEND_AS_PREPARED`: in groups, each once prepared.)
+        let to = crate::queues::for_kind(queue(this).kind);
+        if !crate::host::sendprep::execute(host, &lists[..first], to, this as usize) {
+            let (taken, order) = crate::list::detach(&lists[..first]);
+            host.execute_late(taken, order, to, [0; 2]);
+        }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -330,7 +341,76 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
+    // `LARP_OPT_RELEASE_HELD`: passes that do not wait for another.
+    if crate::renderopt::release_held() != 0 {
+        release_held_flagged(all, by);
+        return;
+    }
     let _one = releasing(by);
+    let _pass = crate::renderlocks::release_pass(); // `LARP_RENDER_LOCKS=report`
+    drain_held(all);
+}
+
+/// `LARP_OPT_RELEASE_HELD` (ported from the newer source tree): set by a
+/// pass that found [`RELEASING`] held and left; the holder, having let the
+/// lock go, finds it and runs one more pass (not forced).
+///
+/// Nothing is lost: the flag is set (sequentially consistent) before the
+/// failed try-lock, so the holder that made it fail lets the lock go after
+/// the set, and every holder reads the flag after letting the lock go; a
+/// holder clears it only right before a pass, which then sees what the
+/// flag was set for. A holder that finds the flag but cannot take the lock
+/// again leaves it to the thread that has the lock, which reads the flag
+/// in its turn. Every holder of [`RELEASING`] does so ([`release`] too).
+static RECHECK: AtomicBool = AtomicBool::new(false);
+
+/// [`release_held`] with `LARP_OPT_RELEASE_HELD`: a title queue call, the
+/// helper and the value watcher, not forcing, leave at a held lock (the
+/// flag set); a fence signal and the present wait for it as before.
+fn release_held_flagged(all: bool, by: Releaser) {
+    let speculative = !all && matches!(by, Releaser::Queue | Releaser::Helper | Releaser::Watcher);
+    let mut one = if speculative {
+        RECHECK.store(true, Ordering::SeqCst);
+        match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                crate::renderopt::add(crate::renderopt::C::Left, 1);
+                crate::renderlocks::release_left(by as usize);
+                return;
+            }
+        }
+    } else {
+        releasing(by)
+    };
+    let mut all = all;
+    loop {
+        RECHECK.store(false, Ordering::SeqCst);
+        {
+            let _pass = crate::renderlocks::release_pass(); // `LARP_RENDER_LOCKS=report`
+            drain_held(all);
+        }
+        drop(one);
+        if !RECHECK.load(Ordering::SeqCst) {
+            break;
+        }
+        // A rerun never forces: what was left for it is a speculative pass.
+        all = false;
+        one = match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                crate::renderopt::add(crate::renderopt::C::HandedOn, 1);
+                break;
+            }
+        };
+        crate::renderopt::add(crate::renderopt::C::Reruns, 1);
+    }
+    crate::renderopt::maybe_line();
+}
+
+/// One pass over the waiting queues, [`RELEASING`] held by the caller.
+fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -453,7 +533,13 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     // for, if anything was.
                     Held::Signal(fence, value) => {
                         if !crate::host::late_signal(fence, value) {
+                            if ahead::on() {
+                                ahead::fence_set(fence, value);
+                            }
                             crate::fence::set(fence as This, value);
+                            if ahead::on() {
+                                ahead::relay_landed();
+                            }
                         }
                     }
                 }
@@ -612,12 +698,18 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 /// one finds it there freed. A release that leaves a reference takes
 /// neither.
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed_held::<Queue, _>(this, || {
+    let left = object::release_boxed_held::<Queue, _>(this, || {
         let one = releasing(Releaser::Queue);
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
         (one, waiting)
-    })
+    });
+    // `LARP_OPT_RELEASE_HELD`: a holder of `RELEASING` too, so it reads the
+    // flag a pass that left it set ([`RECHECK`]).
+    if crate::renderopt::release_held() != 0 && RECHECK.load(Ordering::SeqCst) {
+        release_held(false, Releaser::Queue);
+    }
+    left
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
@@ -639,6 +731,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
+            crate::queues::title_submitted(queue(this).kind, lists.len());
             submit_cut(this, lists);
             return;
         }
@@ -723,6 +816,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    crate::host::sendprep::title_signal(this as usize);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(fence as usize, value)) {
         return S_OK;
@@ -733,7 +827,15 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return S_OK;
     }
     let _ = this;
-    crate::fence::signal(fence, value)
+    // `LARP_FRAME_AHEAD`: nothing in the air, the fence is set at once.
+    if ahead::on() {
+        ahead::fence_set(fence as usize, value);
+    }
+    let result = crate::fence::signal(fence, value);
+    if ahead::on() {
+        ahead::relay_landed();
+    }
+    result
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's
@@ -862,6 +964,7 @@ impl Written {
             Written::Answer(from) => crate::query::landed(from),
             Written::Own(_) | Written::Add(_) => return,
         };
+        crate::titlewatch::note(crate::titlewatch::Site::BottomOfPipe, at as usize, bytes);
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
             if bytes == 4 {
@@ -948,6 +1051,10 @@ extern "system" fn present(
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
     release_held(true, Releaser::Present);
+    // `LARP_VIEW_STRIPES` / `LARP_OPT_VIEW_MIRROR` / `LARP_OPT_RELEASE_HELD`: their 5 s line.
+    if crate::renderopt::any() {
+        crate::renderopt::maybe_line();
+    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1004,6 +1111,10 @@ extern "system" fn present(
             })
             .collect();
         let reflex = crate::reflex::present_begin();
+        // `LARP_FRAME_AHEAD`: the numbers must still rise present by present.
+        if ahead::on() {
+            ahead::present_number(reflex);
+        }
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]

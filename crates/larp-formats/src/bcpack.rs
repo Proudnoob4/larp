@@ -108,6 +108,9 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    /// Per BC7 dictionary entry: whether the two readings of its indices
+    /// differ (`LARP_BCPACK_FIX`).
+    bc7_differs: Vec<bool>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -140,6 +143,13 @@ impl Tables {
     /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
     /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        Tables::parse_with(bytes, bc7_fix() == Bc7Fix::Live)
+    }
+
+    /// [`Tables::parse`], with the BC7 dictionary's indices read the
+    /// console's way when `fixed` (all 32 words after the widths; see
+    /// [`bc7_fix`]), else as before (skip the first, 31 indices).
+    pub fn parse_with(bytes: &[u8], fixed: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -217,6 +227,7 @@ impl Tables {
                 (ep, ix)
             })
             .collect();
+        let mut bc7_differs = Vec::with_capacity(DICTIONARY);
         let bc7 = (0..DICTIONARY)
             .map(|_| {
                 let mut ep = Bc7Ep {
@@ -230,12 +241,23 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                // The 32 words after the widths. Read as before (the
+                // default): the first is the widths again in all entries but
+                // the first, skipped, then 31 indices (only 15 slots for set
+                // 1, which no entry uses: 0 bits). The console's decoder
+                // takes the first word as pixel 0's index (all 32; the newer
+                // public source tree's finding, compared there byte for byte
+                // with the console's decoder): read the old way, the stored
+                // indices land one pixel early (`LARP_BCPACK_FIX`).
+                let mut words = [0i16; 32];
+                for v in &mut words {
                     *v = r.u16() as i16;
                 }
+                let mut old = [0i16; 32];
+                old[..31].copy_from_slice(&words[1..]);
+                bc7_differs.push(old != words);
+                let chosen = if fixed { &words } else { &old };
+                ix.ix.as_flattened_mut().copy_from_slice(chosen);
                 (ep, ix)
             })
             .collect();
@@ -256,7 +278,59 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            bc7_differs,
         })
+    }
+}
+
+/// `LARP_BCPACK_FIX`: unset or `0`, the BC7 dictionary read as before;
+/// `report`, read as before, and the BC7 blocks whose indices build on a
+/// dictionary entry that the console's reading gives otherwise are counted
+/// ([`bc7_fix_counts`]); `1`, read the console's way (all 32 words). Only
+/// `1` changes what the decoder gives, so only it is part of the decoded
+/// store's identity ([`identity_mode`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bc7Fix {
+    Off,
+    Report,
+    Live,
+}
+
+/// The mode of [`Bc7Fix`], read once; an unknown value is off.
+pub fn bc7_fix() -> Bc7Fix {
+    static MODE: std::sync::OnceLock<Bc7Fix> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var_os("LARP_BCPACK_FIX").as_deref().and_then(|v| v.to_str()) {
+        Some("report") => Bc7Fix::Report,
+        Some("1") => Bc7Fix::Live,
+        _ => Bc7Fix::Off,
+    })
+}
+
+/// What beside [`IDENTITY`] decides the decoder's output: empty unless
+/// `LARP_BCPACK_FIX=1`, so the decoded store of a run without it keeps its
+/// identity, and flipping the switch empties the store each time.
+pub fn identity_mode() -> &'static [u8] {
+    match bc7_fix() {
+        Bc7Fix::Live => b"LARP_BCPACK_FIX=1: BC7 dictionary indices, 32 words",
+        _ => b"",
+    }
+}
+
+/// With [`bc7_fix`] on (report or 1), since the last call: BC7 blocks
+/// decoded; of them, those whose indices build on a dictionary entry; of
+/// those, the ones whose entry the two readings give differently (these
+/// come out other than the console's when read as before).
+pub fn bc7_fix_counts() -> [u64; 3] {
+    BC7_COUNTS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+static BC7_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+impl Tables {
+    /// BC7 dictionary entries whose indices the two readings give
+    /// differently, of [`DICTIONARY`].
+    pub fn bc7_entries_differing(&self) -> (usize, usize) {
+        (self.bc7_differs.iter().filter(|&&d| d).count(), self.bc7_differs.len())
     }
 }
 
@@ -772,8 +846,22 @@ fn bc7<'a>(
 ) -> Result<(), Error> {
     let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
+    // `LARP_BCPACK_FIX` (report or 1): blocks, on a dictionary entry, on one
+    // the readings differ in; added once at the end.
+    let counting = bc7_fix() != Bc7Fix::Off;
+    // (A stream that fails part-way adds none of its blocks.)
+    let mut counts = [0u64; 3];
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
+        if counting {
+            counts[0] += 1;
+            if ix_ref > i {
+                counts[1] += 1;
+                if t.bc7_differs.get(ix_ref - i - 1).copied().unwrap_or(false) {
+                    counts[2] += 1;
+                }
+            }
+        }
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
         if ctrl == 0 {
             return Err(Error("unused BC7 control code"));
@@ -851,6 +939,11 @@ fn bc7<'a>(
         }
         history[i % HISTORY] = (ep, ix);
         bc7_pack(&ep, &ix, prec, block);
+    }
+    if counting {
+        for (c, n) in BC7_COUNTS.iter().zip(counts) {
+            c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     Ok(())
 }

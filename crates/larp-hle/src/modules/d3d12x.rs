@@ -19,6 +19,7 @@ extern "system" fn create_device(
 ) -> HRESULT {
     larp_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     larp_gpu::on_failure(host_gpu_failed);
+    if larp_gpu::framewaits::waits_counted() { larp_loader::on_memory_query(larp_gpu::framewaits::loader_query) } // `LARP_SUBMIT_SPLIT`: the handler's queries timed
     device::create(adapter, parameters, iid, out)
 }
 

@@ -378,6 +378,10 @@ pub(crate) struct State {
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
     heap_tables: [(u64, u64); 2],
+    /// `LARP_FAST_HEAP_TABLES` only: the same two tables keyed by the host
+    /// list and the bound title heaps, dropped when heaps are set
+    /// (`crate::renderfast::heap_table`).
+    fast_tables: [crate::renderfast::Cached; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -2010,6 +2014,7 @@ impl State {
             sent: _,
             host_heaps,
             heap_tables,
+            fast_tables,
             dynamic,
             held,
             live,
@@ -2068,6 +2073,7 @@ impl State {
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, 0); 2];
+        *fast_tables = Default::default();
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -2137,11 +2143,21 @@ impl State {
             }
             t => t,
         };
+        if !crate::computegate::helper_takes(list) {
+            return;
+        }
         // SAFETY: an open list.
         unsafe {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+    }
+
+    /// `LARP_RT_BUILD_QUEUE` (`crate::rt::buildq`): whether the pipeline set now has a stage
+    /// that reads host ray-tracing structures (traces them, or picks them from the view heap).
+    pub(crate) fn traces_structures(&self) -> bool {
+        crate::pipeline::host_pipeline(self.pipeline as This)
+            .is_some_and(|p| p.stages.iter().any(|s| s.heap_structures || s.plan.structures))
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2271,6 +2287,8 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
+        // (`LARP_FAST_HEAP_TABLES`' cache: heaps set, answers dropped.)
+        self.fast_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -2423,6 +2441,10 @@ impl State {
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        if !crate::computegate::helper_takes(list) {
+            self.scratch.rtvs = rtvs;
+            return;
+        }
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -2451,6 +2473,34 @@ impl State {
             1 => format!("draws {}x{}, 1 target{depth}", desc.Width, desc.Height).into(),
             n => format!("draws {}x{}, {n} targets{depth}", desc.Width, desc.Height).into(),
         }
+    }
+
+    /// `LARP_CARD_TIMES=all`: the bound targets' shape for a kind's pass
+    /// label (`crate::cardzones::Targets`).
+    fn targets_shape(&self) -> crate::cardzones::Targets {
+        let desc = |t: usize| {
+            // SAFETY: a live host texture.
+            crate::resource::host_resource(t as crate::object::This).map(|texture| unsafe { texture.GetDesc() })
+        };
+        let mut shape = crate::cardzones::Targets::default();
+        for (i, &t) in self.targets.iter().take(8).enumerate() {
+            if let Some(d) = desc(t) {
+                if i == 0 {
+                    shape.size = (d.Width, d.Height);
+                }
+                shape.formats[i] = d.Format.0;
+            }
+            shape.count += 1;
+        }
+        if self.depth != 0
+            && let Some(d) = desc(self.depth)
+        {
+            if shape.count == 0 {
+                shape.size = (d.Width, d.Height);
+            }
+            shape.depth = Some(d.Format.0);
+        }
+        shape
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -2501,6 +2551,7 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
+        list.gate.set_part(self.part as u32);
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
@@ -2523,6 +2574,33 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        // `LARP_COMPUTE_LIST_GATE` (`crate::computegate`): a compute-type
+        // list takes no render targets and no fixed-function state. Under
+        // the gate nothing below is recorded (the title's shadow is kept;
+        // the next dispatch binds heaps, root signature and pipeline);
+        // otherwise classified and recorded as before. (The unbind below on
+        // a continuation part of a compute list was C1's close failure.)
+        if crate::computegate::watching() {
+            use crate::computegate::Class;
+            let state = self.topology_set
+                || !self.viewports.is_empty()
+                || !self.scissors.is_empty()
+                || self.blend.is_some()
+                || self.stencil.is_some()
+                || self.depth_bounds.is_some();
+            let targets = list.takes(Class::ReplayTargets);
+            let rest = !state || list.takes(Class::ReplayState);
+            if !(targets && rest) {
+                return;
+            }
+            crate::computegate::replaying(|| self.set_again_recorded(list));
+            return;
+        }
+        self.set_again_recorded(list);
+    }
+
+    /// [`Self::set_again`]'s fixed-function state, recorded.
+    fn set_again_recorded(&mut self, list: &HostList) {
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2730,6 +2808,8 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
+        // `LARP_PLACE_LINE`: a draw whose bindings are set.
+        crate::cardmem::placeline::drawn();
         true
     }
 
@@ -2893,7 +2973,9 @@ impl State {
             self.set_again(list);
         }
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            // (`LARP_CARD_TIMES=all`: a draw's kind is its pipeline and its targets.)
+            let key = crate::cardzones::draw_key(p, compute, self.targets_key);
+            crate::cardzones::mark(list, key, || crate::cardzones::pipeline_at(p, || self.targets_shape()));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
@@ -2916,6 +2998,11 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+        }
+        // `LARP_COMPUTE_LIST_GATE`: a graphics bind follows a draw, which a
+        // compute-type list under the gate continued on a direct part.
+        if !compute && !list.takes(crate::computegate::Class::GraphicsBind) {
+            return false;
         }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
@@ -3343,6 +3430,12 @@ impl State {
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        // `LARP_FAST_HEAP_TABLES` (port; off: nothing): the last answer for
+        // this list and these heaps, before the heap lookup.
+        let fast = crate::renderfast::heap_table(&self.fast_tables[1], list.id(), self.heaps);
+        if let crate::renderfast::Fast::Answer(gpu) = fast {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3351,6 +3444,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
+        crate::renderfast::heap_table_fill(&mut self.fast_tables[1], fast, list.id(), self.heaps, gpu);
         let asked = (list.id(), gpu);
         if self.heap_tables[1] == asked {
             return Some(gpu);
@@ -3378,6 +3472,12 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+        // `LARP_FAST_HEAP_TABLES` (port; off: nothing): the last answer for
+        // this list and these heaps, before the heap lookup.
+        let fast = crate::renderfast::heap_table(&self.fast_tables[0], list.id(), self.heaps);
+        if let crate::renderfast::Fast::Answer(gpu) = fast {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3386,18 +3486,31 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        crate::renderfast::heap_table_fill(&mut self.fast_tables[0], fast, list.id(), self.heaps, gpu);
         let asked = (list.id(), gpu);
         if self.heap_tables[0] == asked {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
+        // `LARP_FAST_HEAP_TABLES=1` (the port's lifetime fix): every strides
+        // table bound in the list is kept until it has run, a second view
+        // heap's bound after the once-per-list pass included.
+        let kept_early = crate::renderfast::heap_tables_live()
+            && host.strides_buffer().is_some_and(|buffer| {
+                if list.first_use(buffer.as_raw() as usize) {
+                    list.keep(buffer);
+                }
+                true
+            });
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
         if !list.first_use(ONCE) {
             return Some(gpu);
         }
         // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.strides_buffer() {
+        if !kept_early
+            && let Some(buffer) = host.strides_buffer()
+        {
             list.keep(buffer);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
@@ -3837,6 +3950,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        crate::cardmem::placeline::drawn();
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -6028,6 +6142,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            crate::cardzones::triangle(list, count, instances); // `LARP_CARD_TIMES=all`
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -6380,6 +6495,9 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH {
+            crate::cardmem::placeline::drawn();
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -7074,21 +7192,33 @@ impl CastUse {
 
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    if !crate::computegate::helper_takes(list) {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    if !crate::computegate::helper_takes(list) {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
+    if !crate::computegate::helper_takes(list) {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
+    if !crate::computegate::helper_takes(list) {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
@@ -7096,6 +7226,9 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
+    if !crate::computegate::helper_takes(list) {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")

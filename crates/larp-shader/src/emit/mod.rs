@@ -99,14 +99,17 @@
 mod alike;
 mod bitcode;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, no_vignette, no_vignette_summary, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+mod f16native;
 #[cfg(feature = "host")]
 pub mod host;
+mod interphigh;
 mod lower;
 mod made;
+mod meshexact;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -128,6 +131,13 @@ pub use shader::{
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
+pub use f16native::{
+    F16Native, f16_native, f16_native_live, f16_native_setting, program_lines as f16_native_programs,
+    summary as f16_native_summary,
+};
+pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
+pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -514,7 +524,13 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
+    // `LARP_INTERP_HIGH_HALF` (report or 1): the program's f16 interpolations counted once.
+    if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
+        interphigh::scan(by_hash::hash(c), native.stage, p);
+    }
+    // `LARP_F16_NATIVE` (report or 1): the narrowings of the form that stands, counted once.
+    f16native::begin();
+    let r = ir::with_gone(by_hash::stripped_gone(c), || {
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
@@ -523,7 +539,13 @@ pub fn emit(
             }
             r => r,
         }
-    })
+    });
+    if f16native::f16_native() != f16native::F16Native::Off
+        && let Ok(shader) = &r
+    {
+        f16native::settle(by_hash::hash(c), native.stage, &shader.dxil);
+    }
+    r
 }
 
 /// [`emit`]: the forms tried.
@@ -974,7 +996,8 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

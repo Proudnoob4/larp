@@ -145,14 +145,190 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = host_list(this) else { return };
+    let Some(mut list) = host_list(this) else { return };
+    let _split = crate::reflex::split::rec(this.cast(), crate::reflex::split::Kind::State); // `LARP_SUBMIT_SPLIT`
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    // `LARP_RT_BUILD_QUEUE` (`crate::rt::buildq`): the program set reads host structures
+    // the compute queue may build: the list is cut here, the part after behind a wait.
+    if crate::rt::buildq::watching()
+        && guard.traces_structures()
+        && crate::rt::buildq::trace_needs_cut(this as usize, list)
+    {
+        drop(guard);
+        if !rt_trace_cut(this) {
+            crate::rt::buildq::guard(crate::rt::buildq::TRACE_UNCUT);
+        }
+        let Some(after) = host_list(this) else { return };
+        list = after;
+        guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    f(list, &mut guard);
+    drop(guard);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// `LARP_RT_BUILD_QUEUE=compute` (`crate::rt::buildq`): the title list `this` is cut where it
+/// records now, as at a bottom-of-pipe write ([`end_at_write`], with no write): its host list
+/// so far becomes a part of its own, and the title's calls record into a new one from here,
+/// which takes what the title set so far. Nothing is cut where nothing was recorded since the
+/// list's last part (or its reset). Then `f` gets the host list before the place (the part
+/// just ended, or the last earlier part; `after` itself if there is none), for what goes with
+/// the submission of what precedes the place, and the host list after it, whose boundary
+/// (`crate::host::HostList::rt_launch_before`) the caller marks. `None` if `this` is not one
+/// of our lists with a host list, or no new host list could be had.
+pub(crate) fn rt_boundary<R>(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &crate::host::HostList) -> R,
+) -> Option<R> {
+    if !ours(this) {
+        return None;
+    }
+    // SAFETY: one of our lists, by its table; a list is recorded by one thread at a time and
+    // is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if !split_here(list) {
+        return None;
+    }
+    let after = list.host.as_ref()?;
+    let before = list.earlier.last().map_or(after, |p| &p.host);
+    Some(f(before, after))
+}
+
+/// `LARP_RT_BUILD_QUEUE=compute`: a trace is recorded into title list `this` next: the list is
+/// cut here ([`rt_boundary`]'s cut) and a wait for the compute queue's builds stands before
+/// the host list after the place, with the moved calls of this list before it (each must be
+/// launched by then). Whether the wait stands.
+pub(crate) fn rt_trace_cut(this: This) -> bool {
+    if !ours(this) {
+        return false;
+    }
+    // SAFETY: as in [`rt_boundary`].
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if !split_here(list) {
+        return false;
+    }
+    let own: Vec<std::sync::Arc<crate::rt::buildq::Pending>> = list
+        .earlier
+        .iter()
+        .map(|p| &p.host)
+        .chain(list.host.as_ref())
+        .flat_map(crate::host::HostList::rt_launches)
+        .collect();
+    let Some(after) = list.host.as_ref() else { return false };
+    after.rt_wait_before(own);
+    crate::rt::buildq::trace_cut();
+    true
+}
+
+/// Whether `this` is one of our lists (its function table is ours).
+fn ours(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes a command list, ours or not: an object whose first field is
+    // its function table.
+    let table = unsafe { this.cast::<*const ()>().read() };
+    table == LIST_FUNCTIONS.0.as_ptr().cast() || table == NEWER_LIST_FUNCTIONS.0.as_ptr().cast()
+}
+
+/// [`rt_boundary`]'s cut of `list` where it records now: true if the current host list is
+/// untouched (nothing to cut) or was cut; false without a new host list.
+fn split_here(list: &mut List) -> bool {
+    let Some(current) = list.host.as_ref() else {
+        return false;
+    };
+    if current.untouched() {
+        return true;
+    }
+    let Some(fresh) = fresh_list(current.alloc_kind()) else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("command lists: no host list for a cut at ray-tracing structure builds (said once)"));
+        return false;
+    };
+    fresh.gate.set_bound(list.kind == 2);
+    // The title's queries open here go on in the next part.
+    let open = crate::query::hand_over(current);
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    // What the title set so far, on the new host list.
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+        crate::query::take_over(host, open);
+    }
+    true
+}
+
+/// `LARP_COMPUTE_LIST_GATE` (`crate::computegate`): a command of `class`
+/// that must draw (a draw, a clear, a resolve, an occlusion query, the
+/// depth-plane pass, a vendor evaluate) is about to be recorded into title
+/// list `this`. Whether it may be recorded: a compute-type host list under
+/// the gate takes none, so the title list continues on a direct part first
+/// ([`continue_direct`]), and stays on direct parts to its end. False where
+/// no direct part could be had: counted (must be zero) and the command is
+/// left out, as the close of a compute-type list holding it would fail.
+/// Off, on direct lists and in report mode: true (classified by `takes`).
+#[track_caller]
+pub(crate) fn go_direct(this: This, class: crate::computegate::Class) -> bool {
+    if !crate::computegate::watching() || !ours(this) {
+        return true;
+    }
+    let Some(current) = host_list(this) else {
+        return true;
+    };
+    debug_assert!(class.must_draw());
+    if current.takes(class) {
+        return true;
+    }
+    if continue_direct(this) {
+        true
+    } else {
+        crate::computegate::not_continued();
+        false
+    }
+}
+
+/// Title list `this` is continued on a direct host list from here (as at
+/// a cut, [`split_here`], with no wait between): the compute-type part so
+/// far is closed and kept, the new part takes what the title set so far
+/// (a replay, legal on a direct list) and its open queries. A submission
+/// sends the direct part to the graphics queue in its place, between fence
+/// waits (`crate::host` `execute_split`). False without a new host list.
+fn continue_direct(this: This) -> bool {
+    // SAFETY: one of our lists ([`go_direct`]); a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return false;
+    };
+    let Some(fresh) = fresh_list(crate::allocators::DIRECT) else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("compute list gate: no direct host list to continue a compute list on (said once; counted)"));
+        return false;
+    };
+    fresh.gate.set_bound(list.kind == 2);
+    let open = crate::query::hand_over(current);
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
+        crate::query::take_over(host, open);
+    }
+    crate::computegate::continued();
+    true
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -229,6 +405,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    let _split = crate::reflex::split::rec(this.cast(), crate::reflex::split::Kind::Rt); // `LARP_SUBMIT_SPLIT`
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(host, &mut state))
 }
@@ -292,23 +469,29 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+/// A host list that has run and was given back ([`IDLE`]), if one is kept,
+/// on an allocator of `kind` (`crate::allocators`).
+fn idle_list(kind: usize) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    let at = idle.0.iter().rposition(|Idle(list, _)| list.alloc_kind() == kind)?;
+    let Idle(list, bytes) = idle.0.swap_remove(at);
     idle.1 -= bytes;
     Some(list)
 }
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+fn fresh_list(kind: usize) -> Option<crate::host::HostList> {
+    match idle_list(kind) {
         Some(list) => {
+            crate::renderfast::list_taken(true); // `LARP_OPT_LIST_REUSE` (counts)
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => {
+            crate::renderfast::list_taken(false);
+            crate::host::host().and_then(|h| h.new_list_of(kind).ok())
+        }
     }
 }
 
@@ -316,8 +499,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
+fn spare_list(kind: usize) -> Option<crate::host::HostList> {
+    let idle = idle_list(kind);
+    crate::renderfast::list_taken(idle.is_some()); // `LARP_OPT_LIST_REUSE` (counts)
+    idle.or_else(|| crate::host::host().and_then(|h| h.new_closed_list_of(kind).ok()))
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -326,11 +511,22 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    // `LARP_OPT_LIST_REUSE` (port; off: the loop below as it was).
+    let reuse = crate::renderfast::list_reuse_mode();
+    if reuse == 2 {
+        recycle_batched(lists, ran);
+        return;
+    }
+    let count = lists.len();
+    // (`report`: pool-lock takes made, and what one take per pool needs.)
+    let (mut takes, mut states, mut idled) = (0u64, false, false);
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
             state.clear();
+            takes += 1;
+            states = true;
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < IDLE_MOST.0 {
                 spare.push(state);
@@ -342,11 +538,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
+        takes += 1;
         if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
         }
+        takes += 1;
+        idled = true;
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
         host.release();
@@ -360,6 +559,78 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
         }
     }
+    if reuse == 1 {
+        crate::renderfast::list_recycled(count, takes, u64::from(states) + u64::from(ran.iter().any(|&i| i < count)) + u64::from(idled));
+    }
+}
+
+/// `LARP_OPT_LIST_REUSE=1` (ported from a newer build of this layer,
+/// GPL-3.0-or-later): [`recycle`] with each pool lock taken once for all
+/// the lists (the idle count read once, then the states and the lists
+/// given back in one take each). Caps as before; a list over the cap is
+/// let go as before.
+fn recycle_batched(lists: Vec<Detached>, ran: &[usize]) {
+    let count = lists.len();
+    let mut states = Vec::with_capacity(count);
+    let mut to_idle = Vec::with_capacity(count);
+    let mut takes = 0u64;
+    let mut projected = if ran.iter().any(|&i| i < count) {
+        takes += 1;
+        IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+    } else {
+        0
+    };
+    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+        if let Some(mut state) = _state {
+            state.clear();
+            states.push(state);
+        }
+        drop(_uploads);
+        if !ran.contains(&i) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+            continue;
+        }
+        if projected >= IDLE_MOST.0 {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            continue;
+        }
+        // As the title's reset does: what the list kept for its commands
+        // goes; and its allocators' leases.
+        host.release();
+        let bytes = host.scratch_kept();
+        to_idle.push((host, bytes));
+        projected += 1;
+    }
+    if !states.is_empty() {
+        takes += 1;
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        let room = IDLE_MOST.0.saturating_sub(spare.len());
+        spare.extend(states.drain(..).take(room));
+    }
+    // (States over the cap are dropped here, outside the lock.)
+    drop(states);
+    if !to_idle.is_empty() {
+        takes += 1;
+        let mut over = Vec::new();
+        {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for (host, bytes) in to_idle {
+                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                    idle.0.push(Idle(host, bytes));
+                    idle.1 += bytes;
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                    over.push(host);
+                }
+            }
+        }
+        // Lists over the cap are let go outside the lock.
+        drop(over);
+    }
+    crate::renderfast::list_recycled(count, takes, takes);
 }
 
 /// A wait for a memory value recorded into list `this`: the list is cut
@@ -399,7 +670,8 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    crate::computegate::cut(false, list.kind == 2);
+    let Some(fresh) = fresh_list(current.alloc_kind()) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -407,6 +679,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
+    fresh.gate.set_bound(list.kind == 2);
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
     current.close();
@@ -494,7 +767,8 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    crate::computegate::cut(true, list.kind == 2);
+    let Some(fresh) = fresh_list(current.alloc_kind()) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -505,6 +779,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         write(WRITE_NO_LIST);
         return;
     };
+    fresh.gate.set_bound(list.kind == 2);
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
     current.end_at_write();
@@ -588,9 +863,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(crate::queues::title_allocator_kind(title_kind(this))) else {
             continue;
         };
+        fresh.gate.set_bound(title_kind(this) == 2);
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -671,6 +947,7 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    let _phase = crate::submitzones::enter(crate::submitzones::Place::Detach); // `LARP_SUBMIT_PHASES`
     let mut taken: Vec<Detached> = Vec::new();
     // The lists taken, with the places of their host lists in `taken`.
     let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
@@ -683,9 +960,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(crate::queues::title_allocator_kind(title_kind(this))) else {
             continue;
         };
+        fresh.gate.set_bound(title_kind(this) == 2);
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -798,7 +1076,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_of(crate::queues::title_allocator_kind(kind)) {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "command lists: no host command list");
@@ -816,6 +1094,9 @@ fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
     });
+    if let Some(host) = &list.host {
+        host.gate.set_bound(kind == 2);
+    }
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
@@ -843,6 +1124,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    let _split = crate::reflex::split::rec(this.cast(), crate::reflex::split::Kind::Close); // `LARP_SUBMIT_SPLIT`
     if let Some(host) = host_list(this) {
         host.close();
     }
@@ -854,6 +1136,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
+    let _split = crate::reflex::split::rec(this.cast(), crate::reflex::split::Kind::Reset); // `LARP_SUBMIT_SPLIT`
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -866,6 +1149,18 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // `LARP_COMPUTE_LIST_GATE`: a recording continued on a direct part
+        // ([`go_direct`]) and never submitted starts again on a list of
+        // its own type.
+        let want = crate::queues::title_allocator_kind(list.kind);
+        if list.host.as_ref().is_some_and(|h| h.alloc_kind() != want)
+            && let Some(spare) = spare_list(want)
+        {
+            spare.gate.set_bound(list.kind == 2);
+            // (Closed and on no allocator: the reset below opens it. The
+            // direct part was never submitted and is let go as it is.)
+            drop(list.host.replace(spare));
+        }
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -962,15 +1257,25 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
+    let _split = crate::reflex::split::rec(this.cast(), crate::reflex::split::Kind::Barrier); // `LARP_SUBMIT_SPLIT`
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut list = list;
+        let mut host: Vec<Barrier> = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            let mut made = host_barrier(list, b);
+            // `LARP_COMPUTE_LIST_GATE`: a transition with a depth-plane pass
+            // the compute-type list does not take (nothing recorded): again
+            // on a direct part.
+            if crate::computegate::watching() && crate::computegate::take_ask() {
+                let Some((after, again)) = plane_part(this, |l| host_barrier(l, b)) else { return 0 };
+                (list, made) = (after, again);
+            }
+            host.extend(made);
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -998,6 +1303,21 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
     }
     0
+}
+
+/// `LARP_COMPUTE_LIST_GATE`: a title barrier call found a depth-plane pass
+/// a compute-type list does not take and recorded nothing: the title list
+/// `this` goes on on a direct part ([`continue_direct`]), whose host list
+/// is returned for the call to be made again. Without one the caller makes
+/// it again where it is, the pass left out (counted).
+fn plane_part<'a, R>(this: This, again: impl FnOnce(&'a crate::host::HostList) -> R) -> Option<(&'a crate::host::HostList, R)> {
+    if continue_direct(this) {
+        let list = host_list(this)?;
+        return Some((list, again(list)));
+    }
+    // (Counted by the call made again, which has no direct part to ask for.)
+    let list = host_list(this)?;
+    Some((list, crate::computegate::without_direct(|| again(list))))
 }
 
 /// A command of the title's about to be recorded into the list uses
@@ -1114,6 +1434,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
+        crate::busacct::card_copy(len); // `LARP_BUS_ACCOUNT`
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     true
@@ -1564,6 +1885,9 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
+    if !go_direct(this, crate::computegate::Class::Resolve) {
+        return;
+    }
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1633,6 +1957,9 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    if !go_direct(this, crate::computegate::Class::Clear) {
+        return;
+    }
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -1684,6 +2011,9 @@ extern "system" fn clear_dsv(
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    if !go_direct(this, crate::computegate::Class::Clear) {
+        return;
+    }
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
@@ -1806,6 +2136,9 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    if occlusion(kind) && !go_direct(this, crate::computegate::Class::OcclusionQuery) {
+        return;
+    }
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -1813,9 +2146,17 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    if occlusion(kind) && !go_direct(this, crate::computegate::Class::OcclusionQuery) {
+        return;
+    }
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
+}
+
+/// An occlusion query's type (occlusion or binary occlusion): graphics-only.
+fn occlusion(kind: u32) -> bool {
+    kind == crate::query::OCCLUSION || kind == crate::query::BINARY_OCCLUSION
 }
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
@@ -2188,6 +2529,9 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        if !super::draw_on_compute(this) {
+            return;
+        }
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
@@ -2195,11 +2539,13 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        crate::queues::title_dispatch(super::title_kind(this));
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
+        crate::queues::title_dispatch(super::title_kind(this));
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2207,6 +2553,9 @@ mod state {
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        if !super::draw_on_compute(this) {
+            return;
+        }
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
@@ -2225,6 +2574,9 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        if !super::draw_on_compute(this) {
+            return;
+        }
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
@@ -2242,15 +2594,38 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        if !super::draw_on_compute(this) {
+            return;
+        }
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
 }
 
+/// The kind of title list `this` (`D3D12_COMMAND_LIST_TYPE`; 0 for none).
+fn title_kind(this: This) -> u32 {
+    // SAFETY: the title passes one of our lists.
+    unsafe { this.cast::<List>().as_ref() }.map_or(0, |l| l.kind)
+}
+
+/// `LARP_COMPUTE_QUEUE=compute`: a draw on a compute list (its host list
+/// is a compute list, which takes none) is counted (must be zero). With
+/// `LARP_COMPUTE_LIST_GATE` on the list is continued on a direct part first
+/// ([`go_direct`]); false: the draw is not to be recorded.
+#[track_caller]
+fn draw_on_compute(this: This) -> bool {
+    let go = go_direct(this, crate::computegate::Class::Draw);
+    if go && crate::queues::compute_queue() && host_list(this).is_some_and(crate::host::HostList::compute_typed) {
+        crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
+    }
+    go
+}
+
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::framewaits::happened(crate::framewaits::Then::Draw);
+    crate::reflex::split::drawn(); // `LARP_SUBMIT_SPLIT`
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -2285,6 +2660,9 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        if kind != DISPATCH && !go_direct(this, crate::computegate::Class::Draw) {
+            return;
+        }
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
@@ -2325,6 +2703,7 @@ pub(crate) fn take_indirect() -> u64 {
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::reflex::split::drawn(); // `LARP_SUBMIT_SPLIT`
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2475,13 +2854,23 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
     if count > 0
-        && let Some(list) = host_list(this)
+        && let Some(mut list) = host_list(this)
     {
-        let _orders = crate::barriers::title_groups(list, count, groups);
+        let mut _orders = crate::barriers::title_groups(list, count, groups);
+        // `LARP_COMPUTE_LIST_GATE`: the call holds a depth-plane pass the
+        // compute-type list does not take; nothing was recorded.
+        if crate::computegate::watching() && crate::computegate::take_ask() {
+            let Some((after, orders)) = plane_part(this, |l| crate::barriers::title_groups(l, count, groups)) else {
+                return;
+            };
+            (list, _orders) = (after, orders);
+        }
         #[cfg(feature = "diagnostics")]
         if _orders {
             crate::barriers::title_ordered_indirect(list);
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = list;
     }
 }
 

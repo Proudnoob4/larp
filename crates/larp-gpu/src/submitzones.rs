@@ -70,7 +70,17 @@ pub(crate) enum Place {
     Wait,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
+    // Added 7 Dec (`LARP_SUBMIT_PHASES`, `crate::submitphases`; its names
+    // follow this order).
+    /// `Host::submit`: the heap feed's send (`crate::heapfeed::send`).
+    FeedSend,
+    /// `Host::submit`: tile mappings (`crate::sparse::send`).
+    SparseSend,
+    /// `crate::list::detach`.
+    Detach,
 }
+
+const _: () = assert!(Place::Detach as usize + 1 == crate::submitphases::PLACES);
 
 /// A wait or host call inside a place ([`within`]).
 #[derive(Clone, Copy)]
@@ -121,6 +131,9 @@ fn of(place: Place) -> Zone {
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
         Place::FrameWait => at!("frame event wait"),
+        Place::FeedSend => at!("submit: heapfeed send"),
+        Place::SparseSend => at!("submit: sparse send"),
+        Place::Detach => at!("list detach"),
     })
 }
 
@@ -129,30 +142,35 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// `LARP_SUBMIT_PHASES` (`crate::submitphases`): the place to go back to.
+    phase: crate::submitphases::Mark,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let phase = crate::submitphases::enter(place as u8, false);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, phase };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, phase }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let phase = crate::submitphases::enter(Place::Lock as u8, true);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, phase };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, phase }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        crate::submitphases::leave(self.phase);
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +185,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    crate::submitphases::to(place as u8);
     if !larp_tracy::ON {
         return;
     }

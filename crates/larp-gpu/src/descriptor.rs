@@ -10,8 +10,13 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+pub(crate) mod bound;
 pub(crate) mod host;
+mod setnames;
 pub(crate) mod stage;
+/// `LARP_VIEW_PADDING=report|verify|1`: placed views' padding words zeroed
+/// before their shape is named ([`shape_of`]).
+mod viewpad;
 
 /// Offline translation as on a host whose view heap ends in the null slot
 /// `null_slot`: the translator gets the two clamps the game sets from its
@@ -406,6 +411,7 @@ pub(crate) extern "system" fn create_rtv(
         resource,
         desc: described.copied().unwrap_or_default(),
     };
+    crate::titlewatch::note(crate::titlewatch::Site::Descriptor, handle as usize, size_of::<RtvRecord>());
     // SAFETY: the handle is a descriptor slot, at least 112 bytes.
     unsafe { (handle as *mut RtvRecord).write_unaligned(record) };
 }
@@ -501,6 +507,42 @@ struct Views {
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
+    /// (`LARP_CAP_GUARD`, [`bound`]) The entries of placed views (made once
+    /// the shapes are full) in the order made, with their generation: what
+    /// the bound looks at for idle ones; how many of them stand; of each
+    /// entry, the frame of its last write or read plus one.
+    placed_queue: std::collections::VecDeque<(u32, u32)>,
+    placed_live: usize,
+    used: Vec<u64>,
+    /// Entries of placed views in the index (with those `verify` only
+    /// marked ended).
+    placed_all: usize,
+    /// (`1`) The views of the entries the bound ended, oldest first, with
+    /// the entry, the generation they had and the frame they ended in, for a
+    /// record that still names one ([`view_at`]): kept [`bound::GRAVE_FRAMES`]
+    /// frames, at least [`bound::GRAVE_MIN`] and at most [`bound::GRAVE`] of
+    /// them; the sequence number of the oldest; and the place of each by
+    /// its record words (generation above, entry below). By the words, not
+    /// the entry: a freed entry is given again at once and may end again
+    /// while records of its earlier views are still bound.
+    grave: std::collections::VecDeque<(u32, u32, u64, View)>,
+    grave_base: u64,
+    grave_index: Option<std::collections::HashMap<u64, u64>>,
+    /// (`LARP_CAP_GUARD`) Entries the bound ended, given again first in
+    /// first out and only to placed views (a placed view takes no entry a
+    /// released resource freed, `free`): an entry of a placed view only ever
+    /// moves its generation by the bound, so a record of it that finds no
+    /// view is a record of a view the bound ended, exactly.
+    placed_free: std::collections::VecDeque<u32>,
+    /// (`LARP_CAP_GUARD`) Of each entry, the frame its placed view was made
+    /// in plus one; entries the bound keeps for good, used over more than
+    /// [`bound::SPAN`] frames (not of one frame's memory): out of its queue.
+    made: Vec<u64>,
+    placed_kept: usize,
+    /// (`1`) Views a record named again from the grave, by the record's
+    /// words: their record lives on, so they leave the grave for here, kept
+    /// for good.
+    pinned: Option<std::collections::HashMap<u64, View>>,
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -509,6 +551,17 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     shapes: 0,
+    placed_queue: std::collections::VecDeque::new(),
+    placed_live: 0,
+    used: Vec::new(),
+    placed_all: 0,
+    grave: std::collections::VecDeque::new(),
+    grave_base: 0,
+    grave_index: None,
+    placed_free: std::collections::VecDeque::new(),
+    made: Vec::new(),
+    placed_kept: 0,
+    pinned: None,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -616,7 +669,78 @@ thread_local! {
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
-fn shape_number(shape: Shape) -> Option<u32> {
+/// The number of `shape`, whose hash is `h`, if it has one: from the
+/// thread's own list or [`SHAPE_INDEX`], with no lock and none numbered.
+fn shape_known(shape: &Shape, h: u64) -> Option<u32> {
+    let at = h as usize % SHAPE_NUMBERS_KEPT;
+    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
+        Some(Some((s, n))) if s == shape => Some(*n),
+        _ => None,
+    });
+    known.or_else(|| shape_indexed(shape, h).ok())
+}
+
+/// (`LARP_VIEW_SHAPES`, [`setnames`]) The record words of `view`, a placed
+/// buffer view at `address` (below [`PLACED_ADDRESS_BITS`]) of shape
+/// `shape`: a ring name for a view of per-frame memory whose shape has no
+/// number and was not seen in an earlier frame (`1`), else the shape's
+/// number and the address as today (`verify` also gives the ring name
+/// beside them, for its binds to check).
+fn named_words(view: &View, shape: Shape, address: u64, mode: setnames::Mode) -> Option<[u32; 2]> {
+    use setnames::Mode;
+    let h = shape_hash(&shape);
+    let known = shape_known(&shape, h);
+    // A number of its own (not one `verify` gave only to keep the record as
+    // today): as today.
+    if let Some(n) = known
+        && !(mode == Mode::Verify && setnames::shadow_only(n))
+    {
+        return shape_number(shape, address).map(|n| placed_words(n, address));
+    }
+    if !stage::per_frame(view) {
+        let n = shape_number(shape, address)?;
+        if mode == Mode::Verify {
+            setnames::set_shadow_only(n, false);
+        }
+        return Some(placed_words(n, address));
+    }
+    if setnames::recurring(h) {
+        bound::add(bound::C::NamePromoted);
+        let n = shape_number(shape, address)?;
+        if mode == Mode::Verify {
+            setnames::set_shadow_only(n, false);
+        }
+        return Some(placed_words(n, address));
+    }
+    match mode {
+        Mode::On => {
+            if let Some(name) = setnames::name(view, 0) {
+                bound::add(bound::C::NameMade);
+                return Some(placed_words(setnames::FRAMED_SHAPE, name));
+            }
+            shape_number(shape, address).map(|n| placed_words(n, address))
+        }
+        Mode::Verify => {
+            let n = shape_number(shape, address)?;
+            let words = placed_words(n, address);
+            if known.is_none() {
+                setnames::set_shadow_only(n, true);
+            }
+            let old = u64::from(words[1]) << 32 | u64::from(words[0]);
+            if let Some(name) = setnames::name(view, old) {
+                bound::add(bound::C::NameMade);
+                setnames::map(old, name);
+            }
+            Some(words)
+        }
+        Mode::Report | Mode::Off => {
+            bound::add(bound::C::NameWould);
+            shape_number(shape, address).map(|n| placed_words(n, address))
+        }
+    }
+}
+
+fn shape_number(shape: Shape, address: u64) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
@@ -639,7 +763,19 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            let numbered = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h);
+            let Some((n, new)) = numbered else {
+                // (Full: counted as the shape it would have been.)
+                bound::would_shape(&shape, h, address);
+                return None;
+            };
+            if new {
+                bound::new_shape(&shape, address);
+                if viewpad::mode() != viewpad::Mode::Off {
+                    viewpad::new_shape(&shape, address);
+                }
+            }
+            n
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -696,8 +832,21 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// A placed view's shape and its address.
+/// A placed view's shape and its address. With `LARP_VIEW_PADDING=1` the
+/// shape is of the words with their padding zeroed ([`viewpad`]); unset,
+/// the raw words as ever.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    if viewpad::mode() == viewpad::Mode::On {
+        let (r, d) = viewpad::clean(unordered, resource, desc);
+        if r != *resource || d != *desc {
+            viewpad::cleaned_one();
+        }
+        return shape_of_words(unordered, &r, &d);
+    }
+    shape_of_words(unordered, resource, desc)
+}
+
+fn shape_of_words(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
@@ -713,11 +862,22 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// Whether the record words `i`, `generation` name a view by the ring of
+/// `LARP_VIEW_SHAPES` ([`setnames`]).
+pub(crate) fn is_ring_named(i: u32, generation: u32) -> bool {
+    generation >> KIND_SHIFT == PLACED
+        && (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32 == setnames::FRAMED_SHAPE
+        && setnames::mode() == setnames::Mode::On
+}
+
 /// The view of placed memory [`placed_words`] named, or of a mip handle
 /// [`mip_words`] named.
 fn placed_of(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let bits = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    if is_ring_named(i, generation) {
+        return setnames::view(bits);
+    }
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
     let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
@@ -736,15 +896,16 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
 }
 
 impl Views {
-    /// The number of `shape`, a new one if it is not there yet; `None` when
-    /// the shapes are full (the view is then a table entry).
-    fn shape(&mut self, shape: Shape, h: u64) -> Option<u32> {
+    /// The number of `shape`, a new one if it is not there yet, and whether
+    /// it is new; `None` when the shapes are full ([`bound::cap`]; the view
+    /// is then a table entry).
+    fn shape(&mut self, shape: Shape, h: u64) -> Option<(u32, bool)> {
         // (Another thread may have numbered it since the caller looked.)
         let place = match shape_indexed(&shape, h) {
-            Ok(n) => return Some(n),
+            Ok(n) => return Some((n, false)),
             Err(place) => place,
         };
-        if self.shapes >= SHAPES {
+        if self.shapes >= bound::cap() {
             return None;
         }
         let at = self.shapes;
@@ -752,16 +913,25 @@ impl Views {
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
-        Some(at as u32)
+        bound::shapes_reached(self.shapes);
+        Some((at as u32, true))
     }
 
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        let guard = bound::guard();
+        let placed = guard != bound::Guard::Off && matches!(view, View::Placed(..));
         let i = match self.index.get(&view) {
-            Some(&i) => i,
+            Some(&i) => {
+                if placed {
+                    self.placed_used(i, guard);
+                }
+                i
+            }
             None => {
-                let i = match self.free.pop() {
+                let freed = if placed { self.placed_free.pop_front() } else { self.free.pop() };
+                let i = match freed {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
                         i
@@ -775,10 +945,147 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(view, i);
+                if placed {
+                    self.placed_made(i);
+                }
                 i
             }
         };
-        [i, self.list[i as usize].1]
+        let words = [i, self.list[i as usize].1];
+        if placed {
+            self.bound_placed(guard);
+        }
+        words
+    }
+
+    /// (`LARP_CAP_GUARD`) Entry `i`, of a placed view, is made: it stands
+    /// and waits in the queue the bound looks through.
+    fn placed_made(&mut self, i: u32) {
+        let generation = self.list[i as usize].1;
+        if self.used.len() < self.list.len() {
+            self.used.resize(self.list.len(), 0);
+        }
+        if self.made.len() < self.list.len() {
+            self.made.resize(self.list.len(), 0);
+        }
+        self.used[i as usize] = crate::frame::current() + 1;
+        self.made[i as usize] = crate::frame::current() + 1;
+        self.placed_queue.push_back((i, generation));
+        self.placed_live += 1;
+        self.placed_all += 1;
+    }
+
+    /// (`LARP_CAP_GUARD`) Entry `i`, of a placed view, is written or read
+    /// now. One the bound marked (`verify`) stands again.
+    fn placed_used(&mut self, i: u32, guard: bound::Guard) {
+        if let Some(used) = self.used.get_mut(i as usize) {
+            *used = crate::frame::current() + 1;
+        }
+        if guard == bound::Guard::Verify && bound::marked(i).0 == self.list[i as usize].1 {
+            bound::mark(i, 0);
+            self.placed_queue.push_back((i, self.list[i as usize].1));
+            self.placed_live += 1;
+        }
+    }
+
+    /// (`1`) The view entry `i` had at `generation` when the bound ended it,
+    /// if the grave has it still.
+    /// A view found in the grave (not pinned yet) is pinned: its record
+    /// lives on. With the frames since its end (0 if pinned before).
+    fn grave_view(&mut self, i: u32, generation: u32) -> Option<(View, u64)> {
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if let Some(view) = self.pinned.as_ref().and_then(|p| p.get(&key)) {
+            return Some((view.clone(), 0));
+        }
+        let seq = *self.grave_index.as_ref()?.get(&key)?;
+        let (gi, gg, at, view) = self.grave.get(seq.checked_sub(self.grave_base)? as usize)?;
+        if *gi != i || *gg != generation {
+            return None;
+        }
+        let (view, age) = (view.clone(), (crate::frame::current() + 1).saturating_sub(*at));
+        self.pinned.get_or_insert_with(Default::default).insert(key, view.clone());
+        bound::add_now(bound::C::GravePinned);
+        Some((view, age.max(1)))
+    }
+
+    /// Entry `i`'s view of `generation`, ended by the bound in frame `now`,
+    /// into the grave; the oldest there leave once kept long enough.
+    fn bury(&mut self, i: u32, generation: u32, view: View, now: u64) {
+        let index = self.grave_index.get_or_insert_with(Default::default);
+        let seq = self.grave_base + self.grave.len() as u64;
+        self.grave.push_back((i, generation, now, view));
+        index.insert(u64::from(generation) << 32 | u64::from(i), seq);
+        while self.grave.len() > bound::GRAVE_MIN {
+            let Some(&(oi, og, at, _)) = self.grave.front() else { break };
+            if at + bound::GRAVE_FRAMES > now && self.grave.len() <= bound::GRAVE {
+                break;
+            }
+            let key = u64::from(og) << 32 | u64::from(oi);
+            if index.get(&key) == Some(&self.grave_base) {
+                index.remove(&key);
+            }
+            self.grave.pop_front();
+            self.grave_base += 1;
+            bound::add(bound::C::GraveLeft);
+        }
+    }
+
+    /// (`LARP_CAP_GUARD`) Past [`bound::BOUND`] entries of placed views,
+    /// looks at a few of the oldest: one used in the last [`bound::AGE`]
+    /// frames (a write, a read of its view, a bind of its kept view) goes to
+    /// the back (so the bound is exceeded only by entries in use); any other
+    /// ends as a released resource's views do (its generation moved, its
+    /// kept view told, `stage::forgot`), its view kept in the grave for a
+    /// record that still names it ([`Views::grave_view`], by the record's
+    /// words; after the grave let it go a record names no view, never
+    /// another). `verify`: marked only.
+    fn bound_placed(&mut self, guard: bound::Guard) {
+        let now = crate::frame::current() + 1;
+        let mut looked = 0;
+        while self.placed_live > bound::BOUND && looked < 16 {
+            let Some((i, generation)) = self.placed_queue.pop_front() else { break };
+            looked += 1;
+            let Some((view, current)) = self.list.get(i as usize) else { continue };
+            if *current != generation || !matches!(view, View::Placed(..)) {
+                continue;
+            }
+            let last =
+                self.used.get(i as usize).copied().unwrap_or(0).max(stage::entry_used(i)).max(bound::last_bind(i));
+            // Used past its first frames: no view of one frame's memory, its
+            // records may be bound again long after (a level's views at each
+            // lap): kept for good, as a resource's view, out of the queue.
+            let made = self.made.get(i as usize).copied().unwrap_or(0);
+            if made != 0 && last > made + bound::SPAN {
+                self.placed_live -= 1;
+                self.placed_kept += 1;
+                bound::add(bound::C::BoundLongLived);
+                continue;
+            }
+            if last + bound::AGE > now {
+                self.placed_queue.push_back((i, generation));
+                bound::add(bound::C::BoundKept);
+                continue;
+            }
+            self.placed_live -= 1;
+            bound::mark(i, generation);
+            bound::add_now(bound::C::BoundEnded);
+            if guard != bound::Guard::On {
+                continue;
+            }
+            let view = view.clone();
+            self.index.remove(&view);
+            self.placed_all = self.placed_all.saturating_sub(1);
+            self.bury(i, generation, view, now);
+            self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+            self.placed_free.push_back(i);
+            let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+            if ended.len() == ENDED_LOG {
+                ended.pop_front();
+            }
+            ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+            drop(ended);
+            stage::forgot(i, generation);
+        }
     }
 }
 
@@ -796,12 +1103,20 @@ fn words_for(view: View) -> [u32; 2] {
         View::Placed(unordered, resource, desc) => {
             let (shape, address) = shape_of(*unordered, resource, desc);
             if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
+                && let Some(shape) = shape_number(shape, address)
             {
                 return mip_words(shape, address);
             }
+            let mode = setnames::mode();
+            if mode != setnames::Mode::Off
+                && address >> PLACED_ADDRESS_BITS == 0
+                && resource[0] == 1
+                && let Some(words) = named_words(&view, shape, address, mode)
+            {
+                return words;
+            }
             if address >> PLACED_ADDRESS_BITS == 0
-                && let Some(shape) = shape_number(shape)
+                && let Some(shape) = shape_number(shape, address)
             {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1045,6 +1360,7 @@ fn write_record(handle: u64, view: View) -> bool {
 /// after them ([`Record::carried`]).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     let _writing = writing(handle);
+    crate::titlewatch::note(crate::titlewatch::Site::Descriptor, handle as usize, if carried.is_some() { 32 } else { 12 });
     match carried {
         Some([a, b, c, d, e]) => {
             // SAFETY: the handle is a view's descriptor slot, 32 bytes.
@@ -1287,9 +1603,30 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            if *current != generation {
+                // A record of an entry of a placed view the bound ended: its
+                // view from the grave while it has it (`bound`).
+                if bound::guard() == bound::Guard::On && bound::marked(i).0 != 0 {
+                    if let Some((view, age)) = views.grave_view(i, generation) {
+                        bound::add_now(bound::C::BoundRecovered);
+                        if age != 0 {
+                            bound::age(bound::Ages::GraveHit, age);
+                        }
+                        return Some(view);
+                    }
+                    bound::add_now(bound::C::BoundRead);
+                }
+                return None;
+            }
+            let guard = bound::guard();
+            if guard != bound::Guard::Off && matches!(view, View::Placed(..)) {
+                let view = view.clone();
+                views.placed_used(i, guard);
+                return Some(view);
+            }
+            Some(view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -1339,6 +1676,13 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
+    if is_ring_named(i, generation) {
+        // (The ring's view holds it: none once its slot is taken again.)
+        return match placed_of(i, generation)? {
+            View::Placed(_, _, desc) => Some(u64::from(desc[10]) | u64::from(desc[11]) << 32),
+            _ => None,
+        };
+    }
     (generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
 }
 
@@ -1479,12 +1823,12 @@ fn event_record(handle: u64, view: View) {
 /// `f` may take the texture registry's lock (after those, as every making
 /// does) and no lock of this module's.
 fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
-    let Some((heap, _)) = shader_slot(handle) else {
+    let Some((heap, index)) = shader_slot(handle) else {
         return f();
     };
     if let Some(host) = heap.host.get() {
         return match host {
-            Some(host) => host.apart(f),
+            Some(host) => host.apart(index, f),
             None => f(),
         };
     }
@@ -1492,7 +1836,7 @@ fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
     match heap.host.get() {
         Some(Some(host)) => {
             drop(pending);
-            host.apart(f)
+            host.apart(index, f)
         }
         _ => f(),
     }

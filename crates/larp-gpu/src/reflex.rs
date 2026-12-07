@@ -58,12 +58,40 @@
 //! where the host device is sure to be there. Under Proton NVAPI is not
 //! loaded at all while the mode stays off; on Windows the driver profile
 //! has loaded it before the device (`crate::nvprofile`).
+//!
+//! Guard (always on): while DLSS frame generation is on or asked for through
+//! Streamline, a mode Off asked for is given to the library as On (the
+//! library's frame generation fails with "Reflex not detected" otherwise);
+//! said once at WARN, counted as `off_kept_on_for_frame_generation`. When
+//! frame generation goes off, the real Off is given at the next call.
+//!
+//! `LARP_REFLEX_SLEEP` (unset: as before):
+//! - `report`: no change of behaviour. The 5 s Reflex line at INFO with the
+//!   sleep's figures; each frame's stages (stamped where the markers are,
+//!   [`stages_at_present`]) as seven columns after `draws` in the frame CSV
+//!   and a 5 s INFO summary of them ([`Summary`]).
+//! - `skip` (also `skip+report`; `skip` always includes the report): the
+//!   mode stays as asked, every marker goes out, the driver's sleep is NOT
+//!   called (counted). Breaks the vendor's "always call the sleep" rule: a
+//!   one-flight diagnosis arm only.
+//!
+//! `LARP_SUBMIT_SPLIT=report` ([`split`]): the submit stage split by thread
+//! and place, as more columns after the stages (which it turns on as
+//! `report` does, without the Reflex sleep line) and a 5 s INFO line.
+
+//!
+//! `LARP_REFLEX_LATENCY=report` ([`latency`]): the driver's own per-frame
+//! latency report, read once a second, as columns at the end of the frame
+//! CSV and a 5 s INFO line; no change of behaviour.
+
+pub(crate) mod latency;
+pub(crate) mod split;
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 
@@ -148,11 +176,30 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// What is given for `wanted`: Off is given as On while DLSS frame
+/// generation is on or asked for through Streamline (it needs Reflex on).
+fn to_give(wanted: u8) -> u8 {
+    if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_needs_reflex() {
+        Mode::On as u8
+    } else {
+        wanted
+    }
+}
+
+/// Whether the mode given is On for a wanted Off ([`to_give`]); ticks run so
+/// since the last line.
+static KEPT_ON: AtomicBool = AtomicBool::new(false);
+static KEPT_ON_TICKS: AtomicU64 = AtomicU64::new(0);
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let wanted = WANTED.load(Relaxed);
-    if GIVEN.load(Relaxed) != wanted {
+    let giving = to_give(wanted);
+    if GIVEN.load(Relaxed) != giving {
         return "Given to the driver at the title's next frame.".to_owned();
+    }
+    if giving != wanted {
+        return "On: DLSS frame generation needs it (kept on while frame generation is on).".to_owned();
     }
     match API.get() {
         Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
@@ -174,8 +221,9 @@ enum Backend {
 /// to the driver first.
 fn api() -> Option<Backend> {
     let wanted = WANTED.load(Relaxed);
-    if GIVEN.load(Relaxed) != wanted {
-        give(wanted);
+    let giving = to_give(wanted);
+    if GIVEN.load(Relaxed) != giving {
+        give(giving, wanted);
     }
     if !ACTIVE.load(Relaxed) {
         return None;
@@ -194,15 +242,28 @@ pub(crate) fn presenting_frame() -> u64 {
     PRESENTING.load(Relaxed)
 }
 
-/// Gives the mode asked for to the driver: one thread at a time.
+/// Gives the mode `giving` ([`to_give`] of `asked`, the mode asked for) to
+/// the driver: one thread at a time.
 #[cold]
-fn give(wanted: u8) {
+fn give(giving: u8, asked: u8) {
     static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    if GIVEN.load(Relaxed) == wanted {
+    if GIVEN.load(Relaxed) == giving {
         return;
     }
+    let wanted = giving;
     let on = wanted != Mode::Off as u8;
+    let kept = giving != asked;
+    KEPT_ON.store(kept, Relaxed);
+    if kept {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "Reflex: mode Off asked for while DLSS frame generation is on: given to Streamline as On (frame generation fails with \
+                 \"Reflex not detected\" otherwise); the real Off is given once frame generation is off (counted as off_kept_on_for_frame_generation)"
+            );
+        });
+    }
     if crate::streamline::active() {
         // Through Streamline, whose markers DLSS-G needs whatever the mode:
         // they are given with the mode off too.
@@ -376,6 +437,314 @@ static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
 static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+/// (`LARP_REFLEX_SLEEP`) Sleeps not called (`skip`), and sleeps over 1, 4, 8
+/// and 12 ms.
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+static SLEPT_OVER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const OVER_MS: [u64; 4] = [1, 4, 8, 12];
+
+/// `LARP_REFLEX_SLEEP`: `report` (the line at INFO and the frame stages),
+/// `skip` (the driver's sleep not called; always with `report`).
+#[derive(Clone, Copy)]
+struct SleepSwitch {
+    report: bool,
+    skip: bool,
+}
+
+fn sleep_switch() -> SleepSwitch {
+    static SWITCH: OnceLock<SleepSwitch> = OnceLock::new();
+    *SWITCH.get_or_init(|| {
+        let text = std::env::var("LARP_REFLEX_SLEEP").unwrap_or_default().to_ascii_lowercase();
+        let words: Vec<&str> = text.split(['+', ',', ' ']).map(str::trim).filter(|w| !w.is_empty()).collect();
+        let skip = words.contains(&"skip");
+        let report = skip || words.contains(&"report");
+        if let Some(other) = words.iter().find(|w| !matches!(**w, "skip" | "report" | "off" | "0")) {
+            tracing::warn!("LARP_REFLEX_SLEEP: {other:?} is not one of report, skip, skip+report; ignored");
+        }
+        if skip {
+            tracing::warn!(
+                "LARP_REFLEX_SLEEP=skip: the driver's Reflex sleep before each game tick is NOT called (the mode and all markers stay); \
+                 this breaks the vendor's rule to always call the sleep and is for a diagnosis flight only. Report on."
+            );
+        } else if report {
+            tracing::info!(
+                "LARP_REFLEX_SLEEP=report: the Reflex line at INFO every 5 s, the frame stages in the frame CSV \
+                 (sleep_ms,sim_ms,build_ms,handover_ms,submit_ms,present_ms,between_ms) and their 5 s summary; no change of behaviour"
+            );
+        }
+        SleepSwitch { report, skip }
+    })
+}
+
+/// Whether the frame stages are taken (`LARP_REFLEX_SLEEP` report or skip):
+/// the frame CSV then has their columns.
+pub(crate) fn stages_on() -> bool {
+    stamping()
+}
+
+/// Whether the stages are stamped: `LARP_REFLEX_SLEEP` report or skip, or
+/// `LARP_SUBMIT_SPLIT=report` (whose columns follow them).
+fn stamping() -> bool {
+    static STAMPING: OnceLock<bool> = OnceLock::new();
+    *STAMPING.get_or_init(|| sleep_switch().report || split::on())
+}
+
+/// Whether the frame CSV has the submit split's columns after the stages.
+pub(crate) fn split_on() -> bool {
+    split::on()
+}
+
+/// The header of the split's columns after `title_wait_at`.
+pub(crate) const SPLIT_EXTRA_HEADER: &str = split::EXTRA_HEADER;
+
+/// The CSV's stage columns' floats at most: the stages, then the split's.
+pub(crate) const COLUMNS: usize = STAMPS + split::COLUMNS;
+
+/// A present's stage columns ([`stages_at_present`]): the stages and, with
+/// `split`, the submit split's (NaN: none), and the place of the frame's
+/// longest wait on the render side (offset in the title's image plus one;
+/// 0: none).
+#[derive(Clone, Copy)]
+pub(crate) struct StageRow {
+    ms: [f32; COLUMNS],
+    split: bool,
+    wait_at: u32,
+}
+
+impl StageRow {
+    /// The floats the CSV has columns for.
+    pub(crate) fn values(&self) -> &[f32] {
+        &self.ms[..if self.split { STAMPS + split::MAIN } else { STAMPS }]
+    }
+
+    /// With the split: the columns after `title_wait_at`
+    /// ([`split::EXTRA_HEADER`]).
+    pub(crate) fn extras(&self) -> &[f32] {
+        if self.split { &self.ms[STAMPS + split::MAIN..] } else { &[] }
+    }
+
+    /// With the split: its last column, the longest wait's place.
+    pub(crate) fn wait_at(&self) -> Option<u32> {
+        self.split.then_some(self.wait_at)
+    }
+}
+
+/// A frame's stamps, by the frame's number (a ring: a slot is the frame's
+/// number modulo [`RING`]); nanoseconds since [`base`] plus one, 0 for none.
+/// Written where the markers are: the update thread (tick begin, sleep end,
+/// flip, tick end), the submit thread (origin event, present begin); read at
+/// the present's row. A slot is taken by the first stamp of a newer frame.
+const RING: usize = 16;
+const AT_BEGIN: usize = 0;
+const AT_SIM: usize = 1;
+const AT_FLIP: usize = 2;
+const AT_END: usize = 3;
+const AT_ORIGIN: usize = 4;
+const AT_PRESENT: usize = 5;
+/// The update thread's return from the tick before this one's.
+const AT_PREV_END: usize = 6;
+const STAMPS: usize = 7;
+
+struct Slot {
+    frame: AtomicU64,
+    at: [AtomicU64; STAMPS],
+}
+
+static SLOTS: [Slot; RING] = [const { Slot { frame: AtomicU64::new(0), at: [const { AtomicU64::new(0) }; STAMPS] } }; RING];
+/// The update thread's last return from a tick ([`AT_PREV_END`]).
+static LAST_TICK_END: AtomicU64 = AtomicU64::new(0);
+
+fn base() -> Instant {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    *BASE.get_or_init(Instant::now)
+}
+
+fn ns(at: Instant) -> u64 {
+    at.saturating_duration_since(base()).as_nanos() as u64 + 1
+}
+
+fn stamp(frame: u64, at: usize, value: u64) {
+    if frame == 0 || value == 0 {
+        return;
+    }
+    let slot = &SLOTS[frame as usize % RING];
+    let held = slot.frame.load(Acquire);
+    if held != frame {
+        if held > frame || slot.frame.compare_exchange(held, frame, Release, Acquire).is_err() {
+            return;
+        }
+        for (i, a) in slot.at.iter().enumerate() {
+            if i != at {
+                a.store(0, Relaxed);
+            }
+        }
+    }
+    slot.at[at].store(value, Release);
+}
+
+/// The stages of the frame the present being made carries, in ms, NaN where
+/// a stamp is missing: `[sleep, sim, build, handover, submit, present,
+/// between]`. `None` (one cached load) without `LARP_REFLEX_SLEEP`. Called
+/// at each present's row (`crate::host` meter), which also feeds the 5 s
+/// summary.
+pub(crate) fn stages_at_present(now: Instant) -> Option<StageRow> {
+    if !stamping() {
+        return None;
+    }
+    let frame = PRESENTING.load(Relaxed);
+    let mut out = [f32::NAN; STAMPS];
+    let mut origin = 0;
+    if frame != 0 {
+        let slot = &SLOTS[frame as usize % RING];
+        if slot.frame.load(Acquire) == frame {
+            let a: [u64; STAMPS] = std::array::from_fn(|i| slot.at[i].load(Acquire));
+            if slot.frame.load(Acquire) == frame {
+                let span = |from: u64, to: u64| {
+                    if from != 0 && to != 0 { (to as i64 - from as i64) as f64 as f32 / 1e6 } else { f32::NAN }
+                };
+                out = [
+                    span(a[AT_BEGIN], a[AT_SIM]),
+                    span(a[AT_SIM], a[AT_FLIP]),
+                    span(a[AT_FLIP], a[AT_END]),
+                    span(a[AT_END], a[AT_ORIGIN]),
+                    span(a[AT_ORIGIN], a[AT_PRESENT]),
+                    span(a[AT_PRESENT], ns(now)),
+                    span(a[AT_PREV_END], a[AT_BEGIN]),
+                ];
+                origin = a[AT_ORIGIN];
+            }
+        }
+    }
+    let mut row = StageRow { ms: [f32::NAN; COLUMNS], split: split::on(), wait_at: 0 };
+    row.ms[..STAMPS].copy_from_slice(&out);
+    if row.split {
+        let (columns, wait_at) = split::columns(frame, origin);
+        row.ms[STAMPS..].copy_from_slice(&columns);
+        row.wait_at = wait_at;
+    }
+    let late = summary().add(now, &row);
+    if row.split {
+        // `LARP_SUBMIT_SPLIT=sample`: the sampler files the frame's samples
+        // by this.
+        split::verdict(frame, late.is_some());
+    }
+    Some(row)
+}
+
+/// The stages' names, as in the CSV (without `_ms`).
+const STAGE_NAMES: [&str; STAMPS] = ["sleep", "sim", "build", "handover", "submit", "present", "between"];
+/// A frame is late when its present-to-present time is this much over the
+/// median of the [`RUNNING`] frames before it.
+const LATE_MS: f32 = 12.0;
+const RUNNING: usize = 31;
+
+/// The 5 s summary of the stages: only the presenting thread adds.
+#[derive(Default)]
+struct Summary {
+    since: Option<Instant>,
+    last_present: Option<Instant>,
+    recent: VecDeque<f32>,
+    /// Each frame's stages, whether it was late (with its interval's
+    /// excess over the running median), its interval (ms; NaN for the
+    /// first) and the place of its longest wait ([`StageRow`]).
+    rows: Vec<([f32; COLUMNS], Option<f32>, f32, u32)>,
+}
+
+fn summary() -> std::sync::MutexGuard<'static, Summary> {
+    static SUMMARY: OnceLock<Mutex<Summary>> = OnceLock::new();
+    SUMMARY.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn median_of(values: &mut [f32]) -> f32 {
+    values.sort_unstable_by(f32::total_cmp);
+    values[values.len() / 2]
+}
+
+impl Summary {
+    /// Adds a present's row; its interval's excess if late.
+    fn add(&mut self, now: Instant, row: &StageRow) -> Option<f32> {
+        let since = *self.since.get_or_insert(now);
+        let mut late = None;
+        let mut interval = f32::NAN;
+        if let Some(before) = self.last_present.replace(now) {
+            interval = (now - before).as_secs_f32() * 1000.0;
+            if self.recent.len() >= RUNNING / 2 {
+                let mut recent: Vec<f32> = self.recent.iter().copied().collect();
+                let median = median_of(&mut recent);
+                if interval >= median + LATE_MS {
+                    late = Some(interval - median);
+                }
+            }
+            self.recent.push_back(interval);
+            if self.recent.len() > RUNNING {
+                self.recent.pop_front();
+            }
+        }
+        self.rows.push((row.ms, late, interval, row.wait_at));
+        if now - since >= Duration::from_secs(5) {
+            self.line();
+            if row.split {
+                let seen: Vec<split::Seen> = self
+                    .rows
+                    .iter()
+                    .filter(|r| r.2.is_finite())
+                    .map(|r| split::Seen { values: &r.0[STAMPS..], late: r.1, interval: r.2, wait_at: r.3 })
+                    .collect();
+                split::line(&seen);
+            }
+            self.rows.clear();
+            self.since = Some(now);
+        }
+        late
+    }
+
+    /// Median and p90 of each stage; for the late frames, the mean of each
+    /// stage's excess over its own median, and the stage that holds most.
+    fn line(&self) {
+        let mut medians = [f32::NAN; STAMPS];
+        let mut spread = String::new();
+        for (i, name) in STAGE_NAMES.iter().enumerate() {
+            let mut values: Vec<f32> = self.rows.iter().map(|r| r.0[i]).filter(|v| v.is_finite()).collect();
+            if values.is_empty() {
+                spread.push_str(&format!("{name} -, "));
+                continue;
+            }
+            values.sort_unstable_by(f32::total_cmp);
+            medians[i] = values[values.len() / 2];
+            let p90 = values[((values.len() - 1) as f32 * 0.9).round() as usize];
+            spread.push_str(&format!("{name} {:.2}/{:.2}, ", medians[i], p90));
+        }
+        let late: Vec<&([f32; COLUMNS], Option<f32>, f32, u32)> = self.rows.iter().filter(|r| r.1.is_some()).collect();
+        let late_excess = late.iter().filter_map(|r| r.1).sum::<f32>() / late.len().max(1) as f32;
+        let mut excess = [f32::NAN; STAMPS];
+        let mut held = String::new();
+        for (i, name) in STAGE_NAMES.iter().enumerate() {
+            let over: Vec<f32> = late.iter().map(|r| r.0[i] - medians[i]).filter(|v| v.is_finite()).collect();
+            if !over.is_empty() {
+                excess[i] = over.iter().sum::<f32>() / over.len() as f32;
+            }
+            held.push_str(&format!("{name} {:+.2}, ", excess[i]));
+        }
+        let most = (0..STAMPS)
+            .filter(|&i| excess[i].is_finite())
+            .max_by(|&a, &b| excess[a].total_cmp(&excess[b]))
+            .map_or("-", |i| STAGE_NAMES[i]);
+        let unnumbered = self.rows.iter().filter(|r| r.0[..STAMPS].iter().all(|v| !v.is_finite())).count();
+        tracing::info!(
+            "Reflex stages over {} frames (ms, median/p90): {}frames without stamps {}; late frames ({} ms or more over the median of the {} before): {}, \
+             {:+.2} ms on average; their mean excess over each stage's median: {}most in: {}",
+            self.rows.len(),
+            spread,
+            unnumbered,
+            LATE_MS,
+            RUNNING,
+            late.len(),
+            late_excess,
+            held,
+            most,
+        );
+    }
+}
 
 fn mark(api: Backend, frame: u64, kind: Kind) {
     let given = match api {
@@ -397,21 +766,45 @@ pub fn tick_begin() {
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
+    let switch = sleep_switch();
+    if KEPT_ON.load(Relaxed) {
+        KEPT_ON_TICKS.fetch_add(1, Relaxed);
+    }
     {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        let slept_ok = match api {
-            Backend::Streamline => crate::streamline::reflex_sleep(frame),
-            // SAFETY: the host device.
-            Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
-        };
-        if !slept_ok {
-            REFUSED.fetch_add(1, Relaxed);
+        if switch.skip {
+            // `LARP_REFLEX_SLEEP=skip`: a diagnosis arm; the markers stay.
+            SKIPPED.fetch_add(1, Relaxed);
+        } else {
+            let slept_ok = match api {
+                Backend::Streamline => crate::streamline::reflex_sleep(frame),
+                // SAFETY: the host device.
+                Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
+            };
+            if !slept_ok {
+                REFUSED.fetch_add(1, Relaxed);
+            }
         }
-        let slept = before.elapsed().as_micros() as u64;
-        SLEEPS.fetch_add(1, Relaxed);
-        SLEPT_US.fetch_add(slept, Relaxed);
-        LONGEST_US.fetch_max(slept, Relaxed);
+        let after = Instant::now();
+        if !switch.skip {
+            let slept = (after - before).as_micros() as u64;
+            SLEEPS.fetch_add(1, Relaxed);
+            SLEPT_US.fetch_add(slept, Relaxed);
+            LONGEST_US.fetch_max(slept, Relaxed);
+            if switch.report {
+                for (count, ms) in SLEPT_OVER.iter().zip(OVER_MS) {
+                    if slept > ms * 1000 {
+                        count.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+        }
+        if stamping() {
+            stamp(frame, AT_BEGIN, ns(before));
+            stamp(frame, AT_SIM, ns(after));
+            stamp(frame, AT_PREV_END, LAST_TICK_END.load(Relaxed));
+        }
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
@@ -420,6 +813,11 @@ pub fn tick_begin() {
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
     let frame = TICK.swap(0, Relaxed);
+    if frame != 0 && stamping() {
+        let now = ns(Instant::now());
+        stamp(frame, AT_END, now);
+        LAST_TICK_END.store(now, Relaxed);
+    }
     if frame != 0
         && let Some(api) = api()
     {
@@ -432,8 +830,17 @@ pub fn tick_end() {
 /// a tick's second flip, nothing.
 pub fn frame_built() {
     let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
-        NOT_BEGUN.fetch_add(1, Relaxed);
+    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame {
+        if stamping() {
+            let at = ns(Instant::now());
+            stamp(frame, AT_FLIP, at);
+            if split::on() {
+                split::flipped(at);
+            }
+        }
+        if BUILT.swap(frame, Relaxed) != 0 {
+            NOT_BEGUN.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -442,6 +849,10 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    crate::hoststall::seen(1);
+    if token == 0 {
+        crate::submitphases::render_frame_begins(); // `LARP_HEAP_FEED_CUT=report`
+    }
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
@@ -451,6 +862,9 @@ pub fn frame_posted(token: u64) {
         return;
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
+    if split::on() {
+        split::frame_posted(frame.0);
+    }
     let mut submitting = submitting();
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
@@ -469,6 +883,12 @@ pub(crate) fn submit_begin() {
         submitting.current = Some(frame);
         frame.0
     };
+    if stamping() {
+        stamp(frame, AT_ORIGIN, ns(Instant::now()));
+        if split::on() {
+            split::submit_begin(frame);
+        }
+    }
     mark(api, frame, Kind::SubmitStart);
 }
 
@@ -478,6 +898,12 @@ pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    if stamping() {
+        stamp(frame, AT_PRESENT, ns(Instant::now()));
+        if split::on() {
+            split::present_begin(frame);
+        }
+    }
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
@@ -492,6 +918,9 @@ pub(crate) fn present_end(frame: u64) {
     {
         mark(api, frame, Kind::PresentEnd);
     }
+    // `LARP_REFLEX_LATENCY=report`: the report, once a second, on this
+    // (the presenting) thread; one cached load when off.
+    latency::poll();
 }
 
 /// The log's line of what was counted since the last, while the mode is on.
@@ -501,8 +930,33 @@ pub(crate) fn line() {
     }
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
+    let kept_on = KEPT_ON_TICKS.swap(0, Relaxed);
+    if sleep_switch().report {
+        let [o1, o4, o8, o12] = SLEPT_OVER.each_ref().map(|c| c.swap(0, Relaxed));
+        tracing::info!(
+            "Reflex since the last line (LARP_REFLEX_SLEEP): {} ticks, sleeps called {} and skipped {}, {:.2} ms slept a sleep on average, the longest {:.2} ms; \
+             sleeps over 1 ms {}, over 4 ms {}, over 8 ms {}, over 12 ms {}; presents with a tick's frame number {} and with one of their own {}; \
+             built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}; off_kept_on_for_frame_generation {}",
+            sleeps + SKIPPED.load(Relaxed),
+            sleeps,
+            SKIPPED.swap(0, Relaxed),
+            slept as f64 / 1e3 / sleeps.max(1) as f64,
+            LONGEST_US.swap(0, Relaxed) as f64 / 1e3,
+            o1,
+            o4,
+            o8,
+            o12,
+            OF_A_TICK.swap(0, Relaxed),
+            OF_THEIR_OWN.swap(0, Relaxed),
+            NOT_BEGUN.swap(0, Relaxed),
+            NOT_RUN.swap(0, Relaxed),
+            REFUSED.swap(0, Relaxed),
+            kept_on,
+        );
+        return;
+    }
     tracing::debug!(
-        "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
+        "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}; off_kept_on_for_frame_generation {}",
         sleeps,
         slept as f64 / 1e3 / sleeps.max(1) as f64,
         LONGEST_US.swap(0, Relaxed) as f64 / 1e3,
@@ -511,5 +965,6 @@ pub(crate) fn line() {
         NOT_BEGUN.swap(0, Relaxed),
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
+        kept_on,
     );
 }

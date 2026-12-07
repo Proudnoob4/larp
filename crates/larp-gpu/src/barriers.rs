@@ -81,7 +81,19 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
+    D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_INDEX_BUFFER,
+    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_RESOLVE_DEST,
+    D3D12_BARRIER_ACCESS_RESOLVE_SOURCE, D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE, D3D12_BARRIER_ACCESS_STREAM_OUTPUT,
+    D3D12_BARRIER_ACCESS_VERTEX_BUFFER, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+    D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE,
+    D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE,
+    D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+    D3D12_BARRIER_LAYOUT_GENERIC_READ, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED,
+    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL_SHADING,
+    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_DRAW,
+    D3D12_BARRIER_SYNC_INDEX_INPUT, D3D12_BARRIER_SYNC_NON_PIXEL_SHADING, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+    D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_RESOLVE, D3D12_BARRIER_SYNC_VERTEX_SHADING,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
     D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -358,6 +370,25 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
+}
+
+/// For `crate::poolheap::bytes`: a barrier on every subresource of
+/// `texture`, a texture of the layer's (the flags: 1, discard).
+pub(crate) fn layer_whole(texture: &ID3D12Resource, sync: [u32; 2], access: [u32; 2], layout: [u32; 2], flags: u32) -> Texture {
+    Texture { sync, access, layout, resource: texture.as_raw(), sub: WHOLE, flags }
+}
+
+/// For `crate::poolheap::bytes`: one `Barrier` call of global barriers
+/// `globals` and texture barriers `textures` into `list`, a list of the
+/// layer's own (nothing for none).
+pub(crate) fn record_layer(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
+    if globals.is_empty() && textures.is_empty() {
+        return;
+    }
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => record(&list7, globals, textures),
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
 }
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
@@ -645,6 +676,10 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
                     for r in records {
+                        // `LARP_ALIAS_SHARE=verify|textures`: the checks (`crate::poolheap`).
+                        if crate::poolheap::checking() {
+                            crate::poolheap::barrier_buffer(r.resource, r.access[0] == ACCESS_NO_ACCESS);
+                        }
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
                         {
@@ -741,11 +776,19 @@ impl Read {
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
+        // `LARP_ALIAS_SHARE=verify|textures`: the checks (`crate::poolheap`;
+        // D3D12_TEXTURE_BARRIER_FLAG_DISCARD is 1).
+        if crate::poolheap::checking() && r.resource != 0 {
+            crate::poolheap::barrier_texture(r.resource, r.layout[0] == LAYOUT_UNDEFINED, r.flags & 1 != 0, r.layout[1]);
+        }
         let resource = r.resource as crate::object::This;
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
             return;
         };
+        if crate::poolheap::checking() {
+            crate::poolheap::texture_copy(r.resource, &copy);
+        }
         // A texture of the layer's own (an object at a loaded handle,
         // `crate::resource::HostTexture::rest`): its uses move it.
         if copy.rest().is_some() {
@@ -984,6 +1027,116 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    // `LARP_COMPUTE_QUEUE=compute`: a compute list takes the compute
+    // stage's syncs and accesses and the layouts both queue types have.
+    // SAFETY: a plain query of an open list.
+    if crate::queues::compute_queue() && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        let globals: Vec<Global> = globals.iter().map(|g| Global { sync: g.sync.map(compute_sync), access: g.access.map(compute_access) }).collect();
+        let mut kept = Vec::with_capacity(textures.len());
+        for t in textures {
+            if !t.layout.iter().all(|&l| compute_layout(l)) {
+                crate::queues::guard(crate::queues::ILLEGAL_LAYOUT);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        layouts = ?t.layout,
+                        "host queues: a texture barrier on a compute list from or to a layout of the direct queue only;                          left out (said once; must not happen)"
+                    )
+                });
+                continue;
+            }
+            kept.push(Texture { sync: t.sync.map(compute_sync), access: t.access.map(compute_access), ..*t });
+        }
+        if !globals.is_empty() || !kept.is_empty() {
+            record_plain(list7, &globals, &kept);
+        }
+        return;
+    }
+    record_plain(list7, globals, textures);
+}
+
+/// The sync bits only the graphics stages have.
+const GRAPHICS_SYNC: u32 = D3D12_BARRIER_SYNC_DRAW.0 as u32
+    | D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32
+    | D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32
+    | D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32
+    | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32
+    | D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32
+    | D3D12_BARRIER_SYNC_RESOLVE.0 as u32
+    | D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32
+    | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
+
+/// A sync of a compute list: the graphics stages it names become the
+/// compute stage (a compute list runs no other shading), a draw all.
+fn compute_sync(sync: u32) -> u32 {
+    if sync & GRAPHICS_SYNC == 0 {
+        return sync;
+    }
+    crate::queues::guard(crate::queues::WIDENED);
+    if sync & D3D12_BARRIER_SYNC_DRAW.0 as u32 != 0 {
+        return D3D12_BARRIER_SYNC_ALL.0 as u32;
+    }
+    (sync & !GRAPHICS_SYNC) | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32
+}
+
+/// The access bits only the graphics stages have.
+const GRAPHICS_ACCESS: u32 = D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32
+    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32
+    | D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32
+    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32
+    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32
+    | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32
+    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32
+    | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32
+    | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32;
+
+/// An access of a compute list: without what only the graphics stages
+/// access (no access is left as it is; nothing left, the layout's own).
+fn compute_access(access: u32) -> u32 {
+    if access & D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 != 0 || access & GRAPHICS_ACCESS == 0 {
+        return access;
+    }
+    crate::queues::guard(crate::queues::WIDENED);
+    access & !GRAPHICS_ACCESS
+}
+
+/// Whether a compute list may name layout `layout`: the layouts both
+/// queue types have and the compute queue's own.
+fn compute_layout(layout: u32) -> bool {
+    [
+        D3D12_BARRIER_LAYOUT_UNDEFINED,
+        D3D12_BARRIER_LAYOUT_COMMON,
+        D3D12_BARRIER_LAYOUT_GENERIC_READ,
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+        D3D12_BARRIER_LAYOUT_COPY_DEST,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST,
+    ]
+    .iter()
+    .any(|l| l.0 as u32 == layout)
+}
+
+/// `LARP_COMPUTE_WAITS` (`crate::computegate`): whether every subresource
+/// of `texture` is in a layout a compute list may name, so that a copy out
+/// of it, bracketed or not ([`bracket`]), may be recorded on one.
+pub(crate) fn compute_layouts(texture: &crate::resource::HostTexture) -> bool {
+    texture.layouts().iter().all(|&(_, layout)| compute_layout(layout))
+}
+
+/// `LARP_COMPUTE_WAITS`: whether every barrier of `barriers` is from and to
+/// layouts a compute list may name.
+pub(crate) fn compute_barriers(barriers: &[Texture]) -> bool {
+    barriers.iter().all(|t| t.layout.iter().all(|&l| compute_layout(l)))
+}
+
+/// [`record`] as it is given.
+fn record_plain(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1022,6 +1175,27 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
+        // `LARP_COMPUTE_LIST_GATE` (`crate::computegate`): a depth plane's
+        // twin drawn into the plane ([`HostList::twin_out`]) is a draw; a
+        // compute-type list under the gate takes none. Nothing is recorded
+        // here and the caller continues the title list on a direct part and
+        // calls again (`crate::list` `go_direct`); without a direct part the
+        // copies are made and the plane pass is left out (counted).
+        let mut plane = true;
+        if crate::computegate::watching()
+            && read.twins.iter().any(|t| !t.0 && t.2.plane.is_some())
+            && !list.takes(crate::computegate::Class::PlanePass)
+        {
+            if crate::computegate::ask_direct() {
+                read.textures.clear();
+                read.copies.clear();
+                read.twins.clear();
+                return false;
+            }
+            crate::computegate::not_continued();
+            plane = false;
+        }
+        crate::poolheap::listed(list.id());
         read.widen();
         read.host_access();
         #[cfg(feature = "diagnostics")]
@@ -1045,7 +1219,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+            list.twin_out(&read.copies[*at], twin, *sub, plane);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]

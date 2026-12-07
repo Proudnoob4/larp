@@ -535,6 +535,7 @@ pub extern "system" fn ReadFile(
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);
+    let noted = larp_gpu::stallstacks::title_wait(larp_gpu::stallstacks::Wait::ReadFile, file as usize, u64::from(len), 0); // `LARP_STALL_STACKS`
     let (done, error) = {
         // The kernel's write into a page that is not mapped fails the read
         // with no fault a handler could wait out: no change of the runtime's
@@ -563,6 +564,10 @@ pub extern "system" fn ReadFile(
                 "ReadFile: an overlapped read into title memory completes later; its consumers are told before its bytes are in"
             );
         }
+    }
+    drop(noted);
+    if done == 0 {
+        larp_gpu::stallstacks::read_failed(error); // `LARP_STALL_STACKS`
     }
     larp_gpu::kernel_wrote(buffer as usize, len as usize);
     // The title reads the read's own error, not one of the telling's.

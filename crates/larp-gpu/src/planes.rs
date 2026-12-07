@@ -44,6 +44,34 @@ Corner corner(uint i : SV_VertexID) {
 float4 texel(Corner c) : SV_Target {
     return plane.Sample(stretch, c.uv);
 }
+// A plane larger than the target: each target pixel is the average of the
+// plane's texels under its footprint, each weighted by how much of it is
+// covered (an area filter). The footprint in texels is the uv's step from
+// one target pixel to the next times the plane's size (uv runs 0..1 over
+// the target).
+float4 area(Corner c) : SV_Target {
+    uint w, h;
+    plane.GetDimensions(w, h);
+    float2 size = float2(w, h);
+    float2 step = float2(abs(ddx(c.uv.x)), abs(ddy(c.uv.y))) * size;
+    float2 lo = c.uv * size - 0.5 * step;
+    float2 hi = lo + step;
+    int2 first = int2(floor(lo));
+    int2 last = min(int2(ceil(hi)) - 1, first + 7);
+    int2 most = int2(w, h) - 1;
+    float4 sum = 0.0;
+    float total = 0.0;
+    [loop] for (int y = first.y; y <= last.y; ++y) {
+        float wy = max(min(hi.y, y + 1.0) - max(lo.y, float(y)), 0.0);
+        [loop] for (int x = first.x; x <= last.x; ++x) {
+            float wx = max(min(hi.x, x + 1.0) - max(lo.x, float(x)), 0.0);
+            float k = wx * wy;
+            sum += k * plane.Load(int3(clamp(int2(x, y), int2(0, 0), most), 0));
+            total += k;
+        }
+    }
+    return sum / max(total, 1e-6);
+}
 "#;
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
@@ -60,7 +88,8 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    /// By target format, blending, and area filter (else the stretch).
+    made: Mutex<Vec<(i32, bool, bool, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -144,27 +173,28 @@ impl Pass {
     }
 
     /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    /// (`blend`) or not, with the area filter (`area`, for a plane larger
+    /// than the target) or the stretch.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, area: bool) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, _, pipeline)) = made.iter().find(|m| (m.0, m.1, m.2) == (format.0, blend, area)) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let pipeline = match self.make(device, format, blend, area) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                tracing::warn!(error = %e, format = format.0, blend, area, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, blend, area, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, area: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let ps = crate::host::compile(SOURCE, if area { s!("area") } else { s!("texel") }, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -223,7 +253,14 @@ pub(crate) fn record(
     blend: bool,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    // A plane larger than the target either way is scaled down with the
+    // area filter; any other with the stretch, as always (with the window's
+    // picture the size of the largest plane, as unless `LARP_PRESENT_SIZE`
+    // is `output`, no plane is larger).
+    // SAFETY: a live resource.
+    let of = unsafe { plane.GetDesc() };
+    let area = of.Width > u64::from(size[0]) || of.Height > size[1];
+    let Some(pipeline) = pass.pipeline(&host.device, format, blend, area) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,

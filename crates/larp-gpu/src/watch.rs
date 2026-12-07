@@ -632,6 +632,7 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
 /// refresh, around its unmapped pages (one run: 300 such ranges, 570 MB
 /// copied a frame for them, 255 copies a frame reading around holes).
 fn is_view(start: usize, end: usize) -> bool {
+    let _vq = crate::reflex::split::vq(crate::reflex::split::Vq::WatchIsView); // `LARP_SUBMIT_SPLIT`
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
@@ -828,6 +829,7 @@ fn release_aliases(g: &mut Guards, block: usize) -> usize {
 
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
 fn uncommitted_end(block: usize) -> usize {
+    let _vq = crate::reflex::split::vq(crate::reflex::split::Vq::WatchUncommittedEnd); // `LARP_SUBMIT_SPLIT`
     use windows_sys::Win32::System::Memory::{
         MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
@@ -1040,7 +1042,19 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
 /// it, a storage read and its decode into the destination): the guarded
 /// blocks are opened and nothing is told yet. [`kernel_wrote`] follows when
 /// the bytes are in.
+#[track_caller]
 pub fn kernel_write_begins(at: usize, len: usize) {
+    // `LARP_TITLE_WRITES`: by the caller's file (larp-hle `dstorage.rs` or
+    // `files.rs`).
+    if crate::titlewatch::on() {
+        let location = std::panic::Location::caller();
+        let site = if location.file().contains("dstorage") {
+            crate::titlewatch::Site::StorageRead
+        } else {
+            crate::titlewatch::Site::FileRead
+        };
+        crate::titlewatch::note_from(site, at, len, location);
+    }
     write_begins(at, len);
 }
 
@@ -1563,6 +1577,7 @@ static FAULTED: Mutex<std::collections::BTreeMap<usize, u64>> = Mutex::new(std::
 /// Whether `at` is committed memory that can be read now, or written with
 /// `write` (read-only memory is another handler's: a guard's).
 fn accessible(at: usize, write: bool) -> bool {
+    let _vq = crate::reflex::split::vq(crate::reflex::split::Vq::WatchAccessible); // `LARP_SUBMIT_SPLIT`
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE,
         VirtualQuery,
@@ -1581,6 +1596,7 @@ fn accessible(at: usize, write: bool) -> bool {
 
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
+    let _vq = crate::reflex::split::vq(crate::reflex::split::Vq::WatchWritable); // `LARP_SUBMIT_SPLIT`
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };

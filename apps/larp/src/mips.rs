@@ -540,6 +540,9 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
         cpu_read,
         shifted,
         content: t.content(texinfo),
+        // The texinfo's mip slot, for the kept store's order (`LARP_KEPT_ORDER`).
+        // SAFETY: the title's texinfo, alive through the title's call.
+        slot: Some(layer::TitleSlot { index: unsafe { get::<u16>(texinfo + 6) }, entries: class.entries() }),
     };
     let handle = layer::hand_out(&range);
     if cpu_read {
@@ -1681,12 +1684,25 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         } else {
             let mut desc = Block::<56>::new();
             t.d3d_desc(&mut desc, tex + 0x38, bind);
-            Some(layer::hand_out_loaded(&layer::Loaded {
+            let handle = layer::hand_out_loaded(&layer::Loaded {
                 texture: tex,
                 desc: std::array::from_fn(|i| desc.get32(4 * i)),
                 memory: memory as usize,
                 size: u64::from(size),
-            }))
+            });
+            // `LARP_ROWS_KEEP` (unset: nothing): the bytes the row reader
+            // ([`rows_from_memory`]) can reach, kept before any resource
+            // object can be asked for (after the cnf-source-2026-12-06e
+            // drop, larp-dilih, GPL-3.0-or-later; our own code).
+            if layer::rowskeep::mode() != layer::rowskeep::OFF {
+                let len = row_bytes(u32::from(get::<u16>(tex + 0x38))).min(size as usize);
+                if len != 0 {
+                    // SAFETY: the placement's bytes, which the hand-out just
+                    // read whole (`size` of them at `memory`).
+                    layer::keep_rows(handle, std::slice::from_raw_parts(memory as *const u8, len));
+                }
+            }
+            Some(handle)
         };
         // placement {0, 0, memory, count * stride}, dword +32 and byte +36 0.
         let mut placement = Block::<48>::new();
@@ -2247,6 +2263,15 @@ static ROWS_MEMORY: LazyLock<std::sync::RwLock<HashMap<u64, std::sync::Arc<[u8]>
 /// The value that ends a row before its length (0x14404D959).
 const ROW_END: u32 = 0xFFFF_BBFF;
 
+/// The bytes [`rows_from_memory`] can reach for a texture of width field
+/// `width`: `width >> (8 - (width & 7))` rows of `0x100 >> (width & 7)`
+/// dwords (the length it asks [`rows_memory`] for).
+fn row_bytes(width: u32) -> usize {
+    let rows = width >> (8 - (width & 7));
+    let row_len = 0x100u32 >> (width & 7);
+    4 * rows as usize * row_len as usize
+}
+
 /// In place of `tex_rows_u32_read_from_memory_q(object)` 0x14404D770: the
 /// rows of dwords an archetype extension object keeps ({+0x20 capacity,
 /// +0x24 count, +0x28 rows of {count, count, values}}), read once per
@@ -2397,9 +2422,51 @@ fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
     {
         return bytes.clone();
     }
+    // `LARP_ROWS_KEEP` (unset: nothing): the placement's first bytes kept at
+    // the hand-out, served only where the rebuild fails (today a stop).
+    // After the cnf-source-2026-12-06e drop (larp-dilih, GPL-3.0-or-later;
+    // theirs serves them first); our own code.
+    use layer::rowskeep::{self as rk, Ev};
+    let mode = rk::mode();
+    let kept = if mode == rk::OFF { None } else { layer::kept_rows(handle) };
+    let mut short = false;
+    if mode != rk::OFF {
+        rk::count(Ev::Asked, 1);
+        match &kept {
+            None => rk::count(Ev::NothingKept, 1),
+            Some((k, size)) => {
+                short = k.len() < len && (k.len() as u64) < *size;
+                if short {
+                    rk::count(Ev::Short, 1);
+                }
+            }
+        }
+    }
     let Some(bytes) = layer::memory_start(handle, len) else {
+        match &kept {
+            Some((k, _)) if mode == rk::LIVE && !short => {
+                rk::count(Ev::Served, 1);
+                rk::count(Ev::WouldStop, 1);
+                rk::line(&format!("served {} kept bytes of loaded handle {handle:#x} (the rebuild failed)", k.len()));
+                ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).insert(handle, k.clone());
+                return k.clone();
+            }
+            Some(_) => {
+                rk::count(Ev::WouldStop, 1);
+                rk::line(&format!("the rebuild of loaded handle {handle:#x} failed; the title is stopped (as today)"));
+            }
+            None if mode != rk::OFF => {
+                rk::count(Ev::StopNothingKept, 1);
+                rk::line(&format!("the rebuild of loaded handle {handle:#x} failed with nothing kept; the title is stopped"));
+            }
+            None => {}
+        }
         unreached(0x1_4404_D956, "the rows' loaded texture has no memory the layer can rebuild")
     };
+    if let Some((k, _)) = &kept {
+        let n = k.len().min(bytes.len());
+        rk::count(if k[..n] == bytes[..n] { Ev::Same } else { Ev::Different }, 1);
+    }
     let bytes: std::sync::Arc<[u8]> = bytes.into();
     ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).insert(handle, bytes.clone());
     bytes
@@ -2678,6 +2745,10 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ));
     }
     let _ = AT.set(At { m, base });
+    // `LARP_KEPT_ORDER` (off: nothing): the mip slot pointer by this table,
+    // and the hook table's for the same image hash, which must agree.
+    let counts = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts);
+    layer::order_signals(base, m.globals.slots, counts.map(|c| (c.slots, c.starved, c.pressure)));
     for (name, site, hook) in sites {
         // SAFETY: a direct call of this exact image, compared above; the
         // hook has the called function's signature; no title code runs yet.

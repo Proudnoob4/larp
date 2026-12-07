@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -108,6 +108,17 @@ use windows::core::{Interface, PCSTR, s};
 use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
+
+/// `LARP_RT_BUILD_QUEUE` (the builds on a compute queue of the layer's own).
+pub(crate) mod buildq;
+/// `LARP_RT_STRUCT_CACHE` (rehydrated structures kept by their inputs).
+mod cache;
+
+/// The per-frame lines of [`buildq`] and [`cache`] (every build; each only with its switch).
+pub(crate) fn log_switches(frames: f64) {
+    buildq::log(frames);
+    cache::log(frames);
+}
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
@@ -458,6 +469,12 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
 /// range takes the span of its bytes now (memory for its chunks that have none): where no heap
 /// memory can be had it is refused as with no room.
 fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
+    // (`LARP_RT_STRUCT_CACHE=1`: without room, what the cache keeps goes first, and the ask
+    // is made again)
+    allocate_once(len, triangles, array).or_else(|| cache::relieve().then(|| allocate_once(len, triangles, array)).flatten())
+}
+
+fn allocate_once(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
     let (taken, sparse) = {
         let mut p = ranges();
@@ -1250,15 +1267,26 @@ struct Lease {
     resource: ID3D12Resource,
     /// The range's card address.
     gpu: u64,
+    /// Kept by `LARP_RT_STRUCT_CACHE=1` ([`cache`]): other names may map it, so nothing is
+    /// built into it again in place.
+    cached: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Lease {}
+// SAFETY: as above; the flag is atomic.
+unsafe impl Sync for Lease {}
 
 impl Lease {
+    /// [`Lease::take_once`]; without a buffer, what `LARP_RT_STRUCT_CACHE=1` keeps goes first
+    /// and the ask is made again.
+    fn take(size: u64) -> Option<Lease> {
+        Lease::take_once(size).or_else(|| cache::relieve().then(|| Lease::take_once(size)).flatten())
+    }
+
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
-    fn take(size: u64) -> Option<Lease> {
+    fn take_once(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
         let mut s = slabs();
         let found = if len > SLAB_OWN {
@@ -1288,7 +1316,7 @@ impl Lease {
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu })
+        Some(Lease { slab: id, at, len, resource, gpu, cached: AtomicBool::new(false) })
     }
 }
 
@@ -2139,18 +2167,66 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
+    // `LARP_RT_STRUCT_CACHE` ([`cache`]): each description's key; a kept structure maps at
+    // its name with no build (`1`); the others are kept once recorded.
+    let caching = cache::mode() != cache::OFF;
+    let mut keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
+        let key = if caching { cache::key(d) } else { None };
+        if let Some(k) = &key
+            && let Some(hit) = cache::look(k)
+        {
+            reuse(dest, hit);
+            continue;
+        }
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
+            if let Some(k) = key {
+                keyed.push((dest, k, job.info.ResultDataMaxSizeInBytes));
+            }
             jobs.push(job);
         }
     }
-    record(list, jobs, true);
+    record_then(list, jobs, true, move |t| {
+        for (dest, k, bytes) in keyed {
+            cache::built(t, dest, k, bytes);
+        }
+    });
+}
+
+/// `LARP_RT_STRUCT_CACHE=1`: the structure a rehydrate at `dest` would build, kept from an
+/// earlier build of the same inputs ([`cache::look`]), is mapped there: the same range of its
+/// slab, positions copy and compacted size; no card work.
+fn reuse(dest: u64, hit: cache::Hit) {
+    let cache::Hit { lease, range, compacted, compactable } = hit;
+    let mut m = map();
+    let m = m.get_or_insert_with(BTreeMap::new);
+    put(
+        m,
+        dest,
+        Structure {
+            resource: lease.resource.clone(),
+            gpu: lease.gpu,
+            size: lease.len,
+            lease: Some(lease),
+            span: None,
+            top: false,
+            updatable: false,
+            holds: None,
+            range,
+            ranges: None,
+            compactable,
+            compacted,
+            updated: None,
+        },
+    );
+    #[cfg(feature = "diagnostics")]
+    with(&MADE, |m| m.insert(dest, Made { how: "rehydrated (kept from an earlier build)".to_owned(), geometries: Vec::new() }));
 }
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
@@ -2162,6 +2238,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
+    // `LARP_RT_BUILD_QUEUE`: the copy reads a structure the compute queue may build.
+    buildq::reader(list);
     if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
         C[C_COPY_OTHER_MODE].fetch_add(1, Ordering::Relaxed);
         static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -2582,7 +2660,9 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        // (`LARP_RT_FAST_TRACE`, port: at the prebuild and the build alike,
+        // so the sizes the title is told fit the build; unset: the title's.)
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(crate::renderfast::rt_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -2856,19 +2936,73 @@ const T_UNREADABLE: usize = 2;
 /// Records `jobs` on the host list of the title's list `list`: the decodes and instance
 /// passes, then the builds and the compacted sizes.
 fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
+    record_then(list, jobs, rehydrate, |_| {});
+}
+
+/// [`record`], then `then` with the title's host list the jobs' steps were put on (whose
+/// submission sends their builds).
+///
+/// `LARP_RT_BUILD_QUEUE` ([`buildq`]): counted; with `compute`, a call whose structures are
+/// all bottom levels with no compacted size asked is recorded into a compute list of the
+/// layer's at a cut of the title's list (`crate::list::rt_boundary`), its refreshes on the
+/// title's host list before the cut; any other call reads host structures on the title's
+/// queue and is cut before with a wait for the compute queue ([`buildq::reader`]).
+fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, then: impl FnOnce(&HostList)) {
     let copies = COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if jobs.is_empty() {
         return;
     }
     let Some(ready) = made() else { return };
+    let mode = buildq::mode();
+    let movable = mode != buildq::OFF && buildq::movable(&jobs);
+    if mode != buildq::OFF {
+        // A call that stays reads host structures on the title's queue: a trace for the
+        // windows, and with `compute` cut before with a wait.
+        if !movable {
+            buildq::reader(list);
+        }
+        buildq::counted(list, &jobs, rehydrate, movable);
+    }
+    let mut jobs = Some(jobs);
+    let mut then = Some(then);
+    if mode == buildq::COMPUTE && movable {
+        let moved = crate::list::rt_boundary(list as crate::object::This, |t, after| {
+            let Some(p) = buildq::pending_at(after) else { return false };
+            buildq::with_list(&p, |c| {
+                let Some(jobs) = jobs.take() else { return false };
+                for (copy, at, len) in &copies {
+                    copy.refresh(t, *at, *len, Ask::sized(Who::RtRange, *len));
+                }
+                // (the compute list holds the copies it reads as the title's list does)
+                c.hold(Box::new(copies.iter().map(|(copy, ..)| copy.clone()).collect::<Vec<_>>()));
+                buildq::moved(jobs.len() as u64);
+                record_jobs(ready, c, t, jobs, rehydrate, true);
+                if let Some(then) = then.take() {
+                    then(t);
+                }
+                true
+            })
+            .unwrap_or(false)
+        });
+        if moved == Some(true) {
+            return;
+        }
+        // (no cut or list: it stays, behind a wait for the moved builds before it)
+        buildq::stayed();
+        buildq::reader(list);
+    }
+    let Some(jobs) = jobs.take() else { return };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        let passes = record_jobs(ready, l, l, jobs, rehydrate, false);
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
+        }
+        if let Some(then) = then.take() {
+            then(l);
         }
     });
     if done.is_none() {
@@ -2876,8 +3010,10 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     }
 }
 
-/// [`record`] on the host list `l`; whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+/// [`record`] on the host list `l` (`compute`: the layer's compute list of [`buildq`]; else
+/// the title's), the steps that go with the title's submission on `t` (the title's host list,
+/// `l` itself when not `compute`); whether a pass of ours ran.
+fn record_jobs(ready: &Ready, l: &HostList, t: &HostList, mut jobs: Vec<Job>, rehydrate: bool, compute: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
@@ -3067,6 +3203,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            crate::renderfast::rt_built(job.top, flags); // `LARP_RT_FAST_TRACE` (counts)
             let info = job.info;
             let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
@@ -3078,7 +3215,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                // (not into a range `LARP_RT_STRUCT_CACHE=1` keeps: other names may map it)
+                None => match mapped.filter(|s| {
+                    s.0 == job.top
+                        && s.2 >= info.ResultDataMaxSizeInBytes
+                        && s.5.as_ref().is_some_and(|l| !l.cached.load(Ordering::Relaxed))
+                }) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
@@ -3115,8 +3257,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push(Ok(at)),
-                None => {
+                // (on the compute queue the layer's own: the title's is transient memory the
+                // title's queue may reuse meanwhile, `buildq`)
+                Some((at, _)) if !compute => scratch_at.push(Ok(at)),
+                _ => {
                     scratch_at.push(Err(scratch_len));
                     scratch_len += need.max(1).next_multiple_of(256);
                 }
@@ -3294,10 +3438,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
-        write_copies(&ready.copies, l, &jobs, &writes);
+        write_copies(&ready.copies, l, &jobs, &writes, compute);
         passes = true;
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    // (a compute list of `buildq` is timed by its own stamps)
+    if !compute {
+        crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    }
+    // `LARP_PRESENT_QUEUE` part own: counted only; the builds stay in this
+    // title list (they read what shaders wrote earlier on it).
+    crate::host::presentq::rt_builds(descs.len());
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -3316,10 +3466,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         l4.ResourceBarrier(&[uav_barrier()]);
     }
+    // (what is done at the submission or after it: on the title's host list)
     for (dest, resource, gpu, span, holds) in &tops {
-        shown_built(l, *dest, resource, *gpu, span, holds);
+        shown_built(t, *dest, resource, *gpu, span, holds);
     }
-    give_sizes(l, post.as_ref(), &jobs, &descs);
+    give_sizes(l, t, post.as_ref(), &jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
@@ -3353,6 +3504,7 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
 /// memory, or that has no copy, is not answered (counted).
 fn give_sizes(
     l: &HostList,
+    t: &HostList,
     post: Option<&Arc<PostBuild>>,
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
@@ -3392,7 +3544,7 @@ fn give_sizes(
             // readback buffer ([`size_copied`]), which is what its CPU reads.
             if crate::regions::owned(dest as usize, 8) {
                 let from = post.data as usize + 8 * *slot as usize;
-                l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
+                t.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
                 SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, (post.clone(), from));
                 continue;
             }
@@ -3401,8 +3553,8 @@ fn give_sizes(
                 C[C_POST_NO_COPY].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
-            copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
-            copy.gpu_writes(l, dest, 8);
+            copy.refresh(t, dest, 8, Ask::sized(Who::RtRange, 8));
+            copy.gpu_writes(t, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
@@ -3482,9 +3634,11 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
-fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
+fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)], compute: bool) {
     l.used_pipeline("[layer: position copies]");
-    crate::cardzones::own(l, "layer: position copies for the builds");
+    if !compute {
+        crate::cardzones::own(l, "layer: position copies for the builds");
+    }
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
     for (k, range) in writes {

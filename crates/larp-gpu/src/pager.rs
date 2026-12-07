@@ -975,6 +975,22 @@ static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
+/// For `crate::ramacct` (`LARP_RAM_ACCOUNT`): the arena's start and length,
+/// its bytes committed now, and the title's used and budget counters (read
+/// without its lock, as figures). `None` before [`open`]. Atomics and two
+/// reads of the title's image only: no lock.
+pub(crate) fn ram_figures() -> Option<[u64; 5]> {
+    let len = ARENA[1].load(Relaxed);
+    if len == 0 {
+        return None;
+    }
+    let t = TITLE.get()?;
+    // SAFETY: the title's counters, eight bytes each in its image.
+    let (used, budget) =
+        unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
+    Some([ARENA[0].load(Relaxed) as u64, len as u64, COMMITTED.load(Relaxed), used, budget])
+}
+
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
@@ -983,6 +999,12 @@ fn add(i: usize, n: u64) {
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
     if ARENA[1].load(Relaxed) == 0 {
+        return;
+    }
+    // The registry walk and the allocator's lock below are only for this
+    // debug line (ported from the newer source tree): not taken when the
+    // line would not be written.
+    if !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);

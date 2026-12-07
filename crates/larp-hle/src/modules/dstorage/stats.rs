@@ -47,13 +47,19 @@ pub(super) use off::*;
 mod off {
     use super::{Phase, Served};
 
-    /// When a request or status entry was submitted (nothing kept).
+    /// When a request or status entry was submitted: kept only with
+    /// `LARP_STALL_STACKS` (its stall lines' ages; 0 otherwise).
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
+    pub(crate) struct Stamp(u64);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp
+            Stamp(if larp_gpu::stallstacks::on() { larp_gpu::stallstacks::now_ms().max(1) } else { 0 })
+        }
+
+        /// Milliseconds since, if kept.
+        pub(crate) fn ms_ago(self) -> Option<u64> {
+            (self.0 != 0).then(|| larp_gpu::stallstacks::now_ms().saturating_sub(self.0))
         }
     }
 
@@ -84,6 +90,11 @@ mod on {
     impl Stamp {
         pub(crate) fn now() -> Stamp {
             Stamp(Instant::now())
+        }
+
+        /// Milliseconds since.
+        pub(crate) fn ms_ago(self) -> Option<u64> {
+            Some(self.0.elapsed().as_millis() as u64)
         }
     }
 

@@ -267,6 +267,11 @@ impl GraphicsState {
         )
     }
 
+    /// Whether it has an input layout (vertex input; `make::first`'s classes).
+    pub(crate) fn has_inputs(&self) -> bool {
+        !self.inputs.is_empty()
+    }
+
     /// The targets it draws to, as text: their formats and the depth
     /// format (`make::listed`'s choice of quad mask variants).
     pub(crate) fn target_set(&self) -> String {
@@ -755,14 +760,15 @@ impl HostPipeline {
                 return None;
             }
         };
+        // The host code of each stage, held until the pipeline is made
+        // (`LARP_MEM` may have let it go: read back here, `crate::memman`).
+        let dxils: Vec<Option<crate::memman::Code<'_>>> =
+            stages.iter().map(|&(s, _, quad)| translation(s, quad).map(Translated::dxil)).collect();
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            dxils.get(i).and_then(Option::as_ref).map_or(D3D12_SHADER_BYTECODE::default(), |d| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: d.as_ptr().cast(),
+                BytecodeLength: d.len(),
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -880,9 +886,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad)).map(Translated::dxil);
+            let vs = stages[0].0.translated()?.dxil();
+            match larp_shader::emit::rect_list_gs(&vs, ps.as_deref()) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }

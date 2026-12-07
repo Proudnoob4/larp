@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitphases;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -31,6 +32,15 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+// `LARP_RAM_ACCOUNT=report|walk`, `LARP_DRIVER_CACHE_TRIM=report|1`,
+// `LARP_RAM_KEEP_FREE_MB=report`, `LARP_RAM_TRIM=report|1` (off when unset).
+mod ramacct;
+mod drivercache;
+mod ramkeep;
+// `LARP_MEM=report|verify|1` (+ `LARP_MEM_LINES`, `LARP_MEM_SPILL`): the RAM manager (B2).
+mod memman;
+// `LARP_HEAP_TRACK=report`: the release build's global allocator, counted when on.
+mod heaptrack;
 mod poolheap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -71,6 +81,14 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+mod busacct;
+/// `LARP_AUDIO_REPORT=gaps` (`larp-hle` audio): audio gap columns at the end of frames.csv.
+pub mod audiocsv;
+// `LARP_HOST_STALL=report`: host create and release calls timed.
+mod hoststall;
+// `LARP_COPY_SLABS=report|verify|1`, `LARP_ONE_MAKER=report|1`: small host
+// copies from standing heaps; one maker per new copy.
+mod copyslab;
 mod fillclose;
 mod formatviews;
 mod halves;
@@ -79,6 +97,7 @@ mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+mod meshreport;
 pub mod object;
 pub mod overlay;
 pub mod pipeline;
@@ -86,9 +105,21 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+/// `LARP_COMPUTE_LIST_GATE`: the gate and classifier of compute-type host lists.
+mod computegate;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
+/// `LARP_RENDER_LOCKS=report`: copy-queue runs, the view table's lock, the release lock.
+mod renderlocks;
+/// `LARP_VIEW_STRIPES`, `LARP_OPT_VIEW_MIRROR`, `LARP_OPT_RELEASE_HELD` (ported; off when unset).
+mod renderopt;
+/// `LARP_VIEW_HOLD=report`, `LARP_TEX_BEFORE_LOCK=report|1`: the view lock's holds, textures made before it (off when unset).
+mod viewhold;
+/// `LARP_BUFFER_AHEAD=report|1`: buffer host copies made by a worker at the title's view write (off when unset).
+mod bufahead;
+/// `LARP_FAST_HEAP_TABLES`, `LARP_RT_FAST_TRACE`: small render-side fast paths (ported).
+mod renderfast;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
@@ -113,8 +144,10 @@ mod pickwatch;
 mod texlevels;
 mod texture;
 mod titleviews;
+pub mod titlewatch;
 mod planes;
 mod stall;
+pub mod stallstacks;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
@@ -126,7 +159,12 @@ mod writers;
 
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
 pub use hostmem::title_wc_heap;
+pub use ramacct::title_default as ram_title_default;
 pub use titleviews::title_memory_view;
+pub use stall::{exit_summaries, exit_summary_from, our_wait_open};/// Draws run on the host so far (the moving benchmark's "world reached" test, `larp_hle::benchfly`).
+pub fn draws_so_far() -> u64 {
+    draw::drawn()
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.

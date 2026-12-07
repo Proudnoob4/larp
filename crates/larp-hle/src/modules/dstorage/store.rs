@@ -173,6 +173,13 @@ fn identity() -> [u8; 32] {
         hash.update(&(part.len() as u64).to_le_bytes());
         hash.update(part);
     }
+    // `LARP_BCPACK_FIX=1` decodes BC7 otherwise: a store of its own (empty
+    // unless set, so a run without it keeps the store's identity).
+    let mode = larp_formats::bcpack::identity_mode();
+    if !mode.is_empty() {
+        hash.update(&(mode.len() as u64).to_le_bytes());
+        hash.update(mode);
+    }
     *hash.finalize().as_bytes()
 }
 

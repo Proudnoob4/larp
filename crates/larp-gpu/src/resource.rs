@@ -3257,6 +3257,7 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
         } else {
             data
         };
+        crate::titlewatch::note(crate::titlewatch::Site::MapReturn, out as usize, 8);
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(data) };
         // A texture's map opens (its Unmap is the event, `crate::texevents`).

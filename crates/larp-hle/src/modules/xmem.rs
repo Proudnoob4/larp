@@ -162,6 +162,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+        // `LARP_HEAPL_KEEP` (heapkeep.rs): heap L's reservation; the title's
+        // image for the keep lines' thread classes.
+        super::heapkeep::reserved(at as usize, size, asked_kind, flags, asked_protect);
     }
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
@@ -193,6 +196,7 @@ pub extern "system" fn XMemVirtualQuery(
     address: *const c_void,
     out: *mut BasicInformation,
 ) -> BOOL {
+    let mut _vq = larp_gpu::framewaits::title_vq(); // `LARP_SUBMIT_SPLIT`: timed to the return, with the region
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
@@ -201,6 +205,7 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        _vq.region(info.host.BaseAddress as u64, info.host.RegionSize as u64);
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -307,6 +312,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         return block.cast();
     }
+    larp_gpu::ram_title_default(layout.size() as isize); // `LARP_RAM_ACCOUNT` (off: one load)
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -332,6 +338,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        larp_gpu::ram_title_default(-(size as isize)); // `LARP_RAM_ACCOUNT`
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -413,7 +420,7 @@ pub fn alias_pool_pages(count: usize) {
         // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: queries the process's own address space into `info`.
-        let known = unsafe { VirtualQuery(page as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+        let known = { let _vq = larp_gpu::framewaits::query_timed(larp_gpu::framewaits::QuerySite::XmemFault); unsafe { VirtualQuery(page as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } } != 0; // `LARP_SUBMIT_SPLIT`
         if !known || info.Type != MEM_MAPPED || info.State != MEM_RESERVE {
             return EXCEPTION_CONTINUE_SEARCH;
         }
@@ -725,10 +732,16 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    let _vm = larp_gpu::framewaits::title_vm(); // `LARP_SUBMIT_SPLIT`: timed to the return, the table's wait included
     let base = address as usize;
+    // `LARP_HEAPL_KEEP`: timed to the return by thread class (`None` when off).
+    let keep = super::heapkeep::timed(base, n, pages.is_null());
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
+    if keep.is_some() {
+        super::heapkeep::change(base, n, pages, view_at(&physical, base));
+    }
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
@@ -805,7 +818,16 @@ pub extern "system" fn XMemMapPhysicalPages(
         }
         i += run;
     }
+    if keep.is_some() {
+        super::heapkeep::mapped(base, n);
+    }
     address
+}
+
+/// Whether a view shows `at` now (`LARP_HEAPL_KEEP`'s must-be-zero: a
+/// heap-L page mapped where one is shown already).
+fn view_at(physical: &Physical, at: usize) -> bool {
+    physical.views.range(..=at).next_back().is_some_and(|(start, (size, _))| at < start + size)
 }
 
 #[cfg(feature = "diagnostics")]
@@ -893,6 +915,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
+    let _vm = larp_gpu::framewaits::title_vm(); // `LARP_SUBMIT_SPLIT`: timed to the return (its runs count once)
     if addresses.is_null() {
         return 0;
     }

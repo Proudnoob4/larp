@@ -104,6 +104,7 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
     let _zone = larp_tracy::zone!("ray tracing: the title asks a structure's sizes");
     match crate::rt::prebuild(inputs as u64, stream as u64) {
         Some(sizes) if !info.is_null() => {
+            crate::titlewatch::note(crate::titlewatch::Site::StructOut, info as usize, 24);
             // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
             unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
         }

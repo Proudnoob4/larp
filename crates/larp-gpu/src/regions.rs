@@ -905,6 +905,13 @@ pub(crate) fn told() -> u64 {
     RESERVED.load(Relaxed)
 }
 
+/// For `crate::ramacct` (`LARP_RAM_ACCOUNT`): every reservation the title
+/// told, as (base, bytes); a copy taken under the table's read lock.
+pub(crate) fn reservation_ranges() -> Vec<(usize, usize)> {
+    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    regions.iter().map(|r| (r.base, r.len)).collect()
+}
+
 /// The reservations made with these XMem flags, as (base, bytes).
 pub(crate) fn with_flags(flags: u64) -> Vec<(usize, usize)> {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());

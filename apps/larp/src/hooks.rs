@@ -4,6 +4,13 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+// Our part of every hook below runs inside one of these (`LARP_HOOK_CATCH`,
+// `larp_hle::hookguard`): a panic there is caught, named and counted, and
+// the hook falls back to the title's own behaviour (mode `1`). The calls
+// into the title's functions stay outside them. No cost on the normal path
+// (table-driven unwinding; the mode is read only after a panic).
+use larp_hle::hookguard::{guard, guard_or, guard_replaced};
+
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
 /// them for (`larp_game::hooks::Hooks::constant_alignments`): a table's
@@ -59,14 +66,14 @@ extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(WC_HEAP_ALLOC.load(Ordering::Acquire)) };
     let at = original(allocator, size, align);
-    larp_hle::wcdemand::allocated(allocator as usize, at as usize, size as usize);
+    guard("xmem_extheap_alloc_vfn", || larp_hle::wcdemand::allocated(allocator as usize, at as usize, size as usize));
     at
 }
 
 /// In place of `xmem_extheap_free_vfn(allocator, address)`: the pages only
 /// this allocation holds are given back, then the function as it was.
 extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
-    larp_hle::wcdemand::freeing(allocator as usize, at as usize);
+    guard("xmem_extheap_free_vfn", || larp_hle::wcdemand::freeing(allocator as usize, at as usize));
     // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(WC_HEAP_FREE.load(Ordering::Acquire)) };
@@ -320,9 +327,12 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// host's. It has no result (what it leaves in the register is the window's
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
-    // SAFETY: the map the title passed, alive for this call.
-    let chunks = unsafe { physical_chunks(map) };
-    larp_hle::streamed::placed(pager_windows(), &chunks);
+    // The title's own function does nothing on the host: on a panic, nothing is made final.
+    guard("xmem_pager_writeback_ranges_if_unaliased_q", || {
+        // SAFETY: the map the title passed, alive for this call.
+        let chunks = unsafe { physical_chunks(map) };
+        larp_hle::streamed::placed(pager_windows(), &chunks);
+    })
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -334,12 +344,14 @@ extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> 
         unsafe { std::mem::transmute(RELEASE.load(Ordering::Acquire)) };
     // A byte, in the low byte of its register.
     if is_physical & 0xff != 0 {
-        larp_hle::streamed::released(
-            pager_windows(),
-            address as usize,
-            size as usize,
-            larp_hle::streamed::Release::Chunk,
-        );
+        guard("xmem_stream_free_single_chunk_q", || {
+            larp_hle::streamed::released(
+                pager_windows(),
+                address as usize,
+                size as usize,
+                larp_hle::streamed::Release::Chunk,
+            )
+        });
     }
     original(address, size, is_physical)
 }
@@ -353,14 +365,16 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     // SAFETY: as above, two arguments.
     let original: extern "system" fn(usize, *const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
-    // SAFETY: the map the title passed, alive for this call.
-    let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
-    let windows = pager_windows();
-    for (address, size) in chunks {
-        if address != 0 && (whole || size < 0x801) {
-            larp_hle::streamed::released(windows, address, size, larp_hle::streamed::Release::InMap);
+    guard("xmem_resource_map_release_q", || {
+        // SAFETY: the map the title passed, alive for this call.
+        let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
+        let windows = pager_windows();
+        for (address, size) in chunks {
+            if address != 0 && (whole || size < 0x801) {
+                larp_hle::streamed::released(windows, address, size, larp_hle::streamed::Release::InMap);
+            }
         }
-    }
+    });
     original(manager, map)
 }
 
@@ -376,20 +390,22 @@ fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: u64) -> u64
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(VERTEX_FILLS[N].load(Ordering::Acquire)) };
     let result = original(owner, b, c, d);
-    // SAFETY: the owner the title passed, alive for this call: its current
-    // copy at +32 (null if none was made), the copy's vertex buffer object
-    // at +32 (null if its creation failed), which the copy keeps alive.
-    let (memory, len) = unsafe {
-        let copy = (owner as *const u8).add(32).cast::<usize>().read_unaligned();
-        let buffer = if copy == 0 { 0 } else { (copy as *const u8).add(32).cast::<usize>().read_unaligned() };
-        if buffer == 0 {
-            (0, 0)
-        } else {
-            let buffer = resource_at(buffer as *const u8);
-            (buffer.memory, buffer.len)
-        }
-    };
-    larp_hle::streamed::filled(pager_windows(), memory, len);
+    guard("gbuf_vertex_copy_fill", || {
+        // SAFETY: the owner the title passed, alive for this call: its current
+        // copy at +32 (null if none was made), the copy's vertex buffer object
+        // at +32 (null if its creation failed), which the copy keeps alive.
+        let (memory, len) = unsafe {
+            let copy = (owner as *const u8).add(32).cast::<usize>().read_unaligned();
+            let buffer = if copy == 0 { 0 } else { (copy as *const u8).add(32).cast::<usize>().read_unaligned() };
+            if buffer == 0 {
+                (0, 0)
+            } else {
+                let buffer = resource_at(buffer as *const u8);
+                (buffer.memory, buffer.len)
+            }
+        };
+        larp_hle::streamed::filled(pager_windows(), memory, len);
+    });
     result
 }
 
@@ -492,8 +508,18 @@ struct PagerGlobals {
     base: usize,
 }
 
-fn pager_globals() -> &'static PagerGlobals {
-    PAGER_GLOBALS.get().expect("set before the replacements are placed")
+/// Set before the replacements are placed (`stream_pager`), so never `None`
+/// where they run; `None` is said once and the caller answers as the title's
+/// failure would.
+fn pager_globals() -> Option<&'static PagerGlobals> {
+    let g = PAGER_GLOBALS.get();
+    if g.is_none() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::error!("hook: the pager's replacements ran before their globals were set (stream pager)");
+        }
+    }
+    g
 }
 
 /// In place of `xmem_pager_init(window_size, pool_size)`: the arena of the
@@ -504,8 +530,13 @@ fn pager_globals() -> &'static PagerGlobals {
 /// the range of the pieces' addresses (`larp_gpu::pieces`), of the
 /// same size: reserved, never backed. 0 if the windows are set already, or
 /// the arena cannot be reserved (said).
-extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
-    let g = pager_globals();
+extern "system" fn pager_init(window_size: u64, pool_size: u64) -> u64 {
+    // Replaced whole: no title behaviour to fall back to.
+    guard_replaced("xmem_pager_init", || pager_init_body(window_size, pool_size))
+}
+
+fn pager_init_body(window_size: u64, _pool_size: u64) -> u64 {
+    let Some(g) = pager_globals() else { return 0 };
     // SAFETY: the title's globals, eight bytes each, in its mapped image.
     let read = |at: usize| unsafe { (at as *const u64).read_volatile() };
     if read(g.window_a) != 0 {
@@ -542,13 +573,13 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`.
 extern "system" fn pager_alloc_map(_cmds: usize, map: *mut u8) -> u64 {
     // SAFETY: the title's resource map, alive for the call.
-    u64::from(unsafe { larp_hle::pager::alloc_map(map) })
+    guard_replaced("xmem_pager_alloc_resource_map", || u64::from(unsafe { larp_hle::pager::alloc_map(map) }))
 }
 
 /// In place of `xmem_pager_free_resource_map(cmds, map)`.
 extern "system" fn pager_free_map(_cmds: usize, map: *mut u8) {
     // SAFETY: as above.
-    unsafe { larp_hle::pager::free_map(map) }
+    guard_replaced("xmem_pager_free_resource_map", || unsafe { larp_hle::pager::free_map(map) })
 }
 
 /// In place of `xmem_pager_span_encode(address, size)`: no span of pool
@@ -575,8 +606,10 @@ extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
 /// +0xC the stride (low 12 bits), +0xE the bind flags, +0x10 the memory
 /// flags, +0x18 the memory, +0x20 the resource, +0x30 the attribute list,
 /// +0x38 its descriptor, whose byte +0xC (+0x44) holds the flags.
+// Not wrapped as a whole: it calls the title's functions between its own
+// steps; only the layer's own calls in it are (`crate::copyback`).
 extern "system" fn readback_dest(item: *mut u8) -> u64 {
-    let g = pager_globals();
+    let Some(g) = pager_globals() else { return 0 };
     let calls = &g.readback;
     let at = |rva: usize| g.base + rva;
     // SAFETY: the title's functions at their offsets in this build, with
@@ -627,7 +660,8 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
         // plain layout: swizzle mode (byte 8) 0 and flags byte 0xC without
         // 0x10, which would force a tiled mode (`tex_desc_to_d3d_desc`).
         let resource = texture.add(0x20).cast::<usize>().read_unaligned();
-        if crate::copyback::card_written(resource) {
+        // A panic in the test: the title's own path below.
+        if guard("xmem_readback_item_alloc_dest_q (card-written test)", || crate::copyback::card_written(resource)) {
             let mut block = [0u64; 4];
             let b = block.as_mut_ptr().cast::<u8>();
             std::ptr::copy_nonoverlapping(item.add(8).cast_const(), b, 14);
@@ -638,7 +672,9 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
             b.add(0x1C).write(item.add(0x48).read());
             let layout = getter(b);
             set_getter(item, layout);
-            return crate::copyback::item_block(item as usize, resource, layout);
+            return guard_replaced("xmem_readback_item_alloc_dest_q (the layer's block)", || {
+                crate::copyback::item_block(item as usize, resource, layout)
+            });
         }
         // The getter's block: the texture's descriptor (its first 14
         // bytes), the memory flags' low two bits, the item's mip (eight
@@ -736,9 +772,17 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
         match unsafe { larp_loader::replace(base + f.rva, f.entry, hook) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced (stream pager)", f.rva),
             // With some replaced and not all, hand-outs and releases would
-            // go to two allocators.
-            Err(e) => panic!("{name} at title+{:#x} not replaced after its entry was compared: {e}; the pager would be \
-                              half replaced", f.rva),
+            // go to two allocators: an error that stops the run before the
+            // title starts (it was a panic here).
+            Err(e) => {
+                let text = format!(
+                    "{name} at title+{:#x} not replaced after its entry was compared: {e}; the pager would be half \
+                     replaced (stream pager)",
+                    f.rva
+                );
+                tracing::error!("hook: {text}");
+                return Err(text);
+            }
         }
     }
     Ok(())
@@ -757,13 +801,20 @@ static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
-    // SAFETY: the title's record of the phase, which it is about to read.
-    let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
-    let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
-    let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
-    let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let named = guard("frame_render_phase_invoke", || {
+        // SAFETY: the title's record of the phase, which it is about to read.
+        let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+        let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
+        let zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
+        let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+        Some((zone, before))
+    });
     let result = original(phase);
-    larp_hle::cardzones::title_records(before);
+    if let Some((_zone, before)) = named {
+        guard("frame_render_phase_invoke", || {
+            larp_hle::cardzones::title_records(before);
+        });
+    }
     result
 }
 
@@ -813,7 +864,7 @@ extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
-    larp_hle::modules::d3d12x::wait_until_all_made();
+    guard("frame_render_phases_create", larp_hle::modules::d3d12x::wait_until_all_made);
     result
 }
 
@@ -844,9 +895,9 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
-    larp_hle::reflex::tick_begin();
+    guard("frame_game_state_ingame_tick_q", larp_hle::reflex::tick_begin);
     let result = original(state);
-    larp_hle::reflex::tick_end();
+    guard("frame_game_state_ingame_tick_q", larp_hle::reflex::tick_end);
     result
 }
 
@@ -861,8 +912,10 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
-    larp_hle::reflex::frame_posted(token);
-    larp_hle::dlss::render_frame_begins();
+    guard("frame_post_frame_token", || {
+        larp_hle::reflex::frame_posted(token);
+        larp_hle::dlss::render_frame_begins();
+    });
     original(token)
 }
 
@@ -898,6 +951,142 @@ pub fn reflex(blake3_hex: &str, base: usize) {
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
         }
     }
+    frame_ahead(blake3_hex, base);
+}
+
+// `LARP_FRAME_AHEAD` (`larp_gpu::queue::ahead`, here `larp_hle::ahead`): the
+// render thread's frame-end wait. Offsets in the image of the one build the
+// bytes below are checked against; nothing is placed unless the switch is
+// set, the build is known and every byte matches.
+
+/// The loop around the wait's call in `Frame_WaitPrevFrameFence`
+/// (0x142474740), from 0x142474799, ending in the call itself.
+const AHEAD_LOOP: usize = 0x0247_4799;
+const AHEAD_LOOP_BYTES: [u8; 22] = [
+    0x89, 0xf8, // mov eax, edi
+    0x83, 0xe0, 0x01, // and eax, 1
+    0x48, 0x8b, 0x0c, 0xc3, // mov rcx, [rbx+rax*8]
+    0x48, 0x83, 0xf9, 0xff, // cmp rcx, -1
+    0x74, 0x07, // jz +7
+    0xb2, 0x01, // mov dl, 1
+    0xe8, 0xa1, 0xc2, 0xb3, 0x02, // call Gfx_FenceWaitTagged
+];
+/// `call Gfx_FenceWaitTagged` (0x144fb0a50) at 0x1424747aa.
+const AHEAD_WAIT_CALL: usize = 0x0247_47aa;
+const AHEAD_WAIT_CALL_BYTES: [u8; 5] = [0xe8, 0xa1, 0xc2, 0xb3, 0x02];
+const AHEAD_WAIT: usize = 0x04fb_0a50;
+/// `Gfx_FenceWaitTagged`'s entry: `mov rax, rcx; mov r8d, edx`.
+const AHEAD_WAIT_PROLOGUE: [u8; 6] = [0x48, 0x89, 0xc8, 0x41, 0x89, 0xd0];
+/// `Frame_RenderEndOfFrame`'s call of `Frame_WaitPrevFrameFence`:
+/// `mov rcx, [rsi]; call 0x142474740; mov r15d, 1`, from 0x1424848bd.
+const AHEAD_ARM_FROM: usize = 0x0248_48bd;
+const AHEAD_ARM_BYTES: [u8; 14] = [0x48, 0x8B, 0x0E, 0xE8, 0x7B, 0xFE, 0xFE, 0xFF, 0x41, 0xBF, 0x01, 0x00, 0x00, 0x00];
+const AHEAD_FRAME_WAIT: usize = 0x0247_4740;
+/// `Gfx_FenceIsComplete` (0x144dad000), the title's fence polls: `mov rax,
+/// rcx; mov rdx, rcx`.
+const AHEAD_POLL: usize = 0x04da_d000;
+const AHEAD_POLL_PROLOGUE: [u8; 6] = [0x48, 0x89, 0xc8, 0x48, 0x89, 0xca];
+
+/// The image the frame-ahead hooks are in.
+static AHEAD_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the call of `Gfx_FenceWaitTagged(value, 1)` in the frame-end
+/// loop: met early (`1` at the release point), else the title's wait.
+extern "system" fn ahead_frame_end_wait(value: u64, flag: u32) -> u64 {
+    let early = guard("Frame_WaitPrevFrameFence (LARP_FRAME_AHEAD)", || larp_hle::ahead::frame_end(value));
+    let result = if early {
+        0
+    } else {
+        // SAFETY: the title's function at the address its call named (bytes
+        // checked at the install), called as the title called it.
+        let original: extern "system" fn(u64, u32) -> u64 =
+            unsafe { std::mem::transmute(AHEAD_BASE.load(Ordering::Acquire) + AHEAD_WAIT) };
+        larp_hle::ahead::our_wait(true);
+        let result = original(value, flag);
+        larp_hle::ahead::our_wait(false);
+        result
+    };
+    guard("Frame_WaitPrevFrameFence (LARP_FRAME_AHEAD)", || larp_hle::ahead::frame_end_returned(value, early));
+    result
+}
+
+/// Before `Frame_RenderEndOfFrame` calls `Frame_WaitPrevFrameFence(rcx)`:
+/// the frame end that may be met early.
+unsafe extern "C" fn ahead_armed(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: the thunk's saved registers.
+    let param = unsafe { (*regs).rcx };
+    guard("Frame_RenderEndOfFrame (LARP_FRAME_AHEAD)", || larp_hle::ahead::armed(param));
+}
+
+/// At `Gfx_FenceWaitTagged`'s entry: a wait other than the frame end's.
+unsafe extern "C" fn ahead_other_wait(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: the thunk's saved registers.
+    let tagged = unsafe { (*regs).rcx };
+    guard("Gfx_FenceWaitTagged (LARP_FRAME_AHEAD)", || larp_hle::ahead::other_read(0, tagged));
+}
+
+/// At `Gfx_FenceIsComplete`'s entry: a poll of a fence value.
+unsafe extern "C" fn ahead_other_poll(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: the thunk's saved registers.
+    let tagged = unsafe { (*regs).rcx };
+    guard("Gfx_FenceIsComplete (LARP_FRAME_AHEAD)", || larp_hle::ahead::other_read(1, tagged));
+}
+
+/// With `LARP_FRAME_AHEAD` set: hooks the render thread's frame-end wait
+/// (its call replaced, its one caller from the frame end armed) and, to
+/// count the title's other reads of its present fence, the entries of the
+/// fence wait and the fence poll. Each place's bytes are checked first; the
+/// frame-end pair goes in together or `1` releases nothing. Call before the
+/// title runs.
+fn frame_ahead(blake3_hex: &str, base: usize) {
+    if !larp_hle::ahead::on() {
+        return;
+    }
+    if larp_game::hooks::hooks(blake3_hex).is_none() {
+        tracing::warn!("frame ahead (LARP_FRAME_AHEAD): not a build known here; nothing placed");
+        larp_hle::ahead::frame_end_hooked(false);
+        return;
+    }
+    // SAFETY: the known build's image, mapped at `base` (its hash checked),
+    // read before any title code runs.
+    let holds = |at: usize, expected: &[u8]| unsafe { std::slice::from_raw_parts((base + at) as *const u8, expected.len()) } == expected;
+    AHEAD_BASE.store(base, Ordering::Release);
+    larp_hle::ahead::image(base);
+    // The two counting hooks first: the frame end's own call of the wait
+    // then goes through the wait's entry too (told apart by `our_wait`).
+    for (name, at, prologue, routine) in [
+        ("Gfx_FenceWaitTagged", AHEAD_WAIT, &AHEAD_WAIT_PROLOGUE, ahead_other_wait as larp_loader::callhook::Before),
+        ("Gfx_FenceIsComplete", AHEAD_POLL, &AHEAD_POLL_PROLOGUE, ahead_other_poll as larp_loader::callhook::Before),
+    ] {
+        // SAFETY: as above; the prologue is checked there.
+        match unsafe { larp_loader::callhook::hook_entry(base + at, prologue, routine) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{at:#x} (LARP_FRAME_AHEAD: the title's other fence reads counted)"),
+            Err(e) => tracing::warn!("hook: {name} at title+{at:#x} not placed: {e}; its present-fence reads are not counted (LARP_FRAME_AHEAD)"),
+        }
+    }
+    let mut frame_end = false;
+    if holds(AHEAD_LOOP, &AHEAD_LOOP_BYTES) && holds(AHEAD_ARM_FROM, &AHEAD_ARM_BYTES) {
+        // SAFETY: as above; the five bytes are checked there.
+        match unsafe { larp_loader::call_site(base + AHEAD_WAIT_CALL, &AHEAD_WAIT_CALL_BYTES, ahead_frame_end_wait as *const () as usize) } {
+            Ok(()) => {
+                // SAFETY: as above; the call is checked there.
+                match unsafe { larp_loader::callhook::redirect_call(base + AHEAD_ARM_FROM + 3, base + AHEAD_FRAME_WAIT, ahead_armed) } {
+                    Ok(()) => frame_end = true,
+                    // The wait is replaced and never armed: every wait is the title's.
+                    Err(e) => tracing::warn!("frame ahead (LARP_FRAME_AHEAD): the frame end's call of its wait not hooked: {e}; nothing is measured or released"),
+                }
+            }
+            Err(e) => tracing::warn!("frame ahead (LARP_FRAME_AHEAD): the frame-end wait's call not replaced: {e}; nothing is measured or released"),
+        }
+    } else {
+        tracing::warn!("frame ahead (LARP_FRAME_AHEAD): the frame-end wait's bytes are not those known; nothing placed there");
+    }
+    larp_hle::ahead::frame_end_hooked(frame_end);
+    tracing::info!(
+        frame_end,
+        "frame ahead (LARP_FRAME_AHEAD): the render thread's frame-end wait {}",
+        if frame_end { "hooked" } else { "not hooked" }
+    );
 }
 
 /// The two functions that bind a global block's shared table, as they
@@ -935,30 +1124,38 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
-    let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
-        return original(context, block);
-    }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-            if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                );
-            }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    // Our part: whether this bind takes the lock, and taking it. On a
+    // panic, the bind runs as the title's own (no lock).
+    let held = guard("desc_global_table_bind", || {
+        let index = block as u32 as usize;
+        let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+            // SAFETY: the title's array of a byte per block, in its image.
+            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+        if written || GLOBAL_TABLE_INSIDE.get() {
+            return None;
         }
+        let held = match GLOBAL_TABLE_LOCK.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if waited.is_power_of_two() {
+                    tracing::debug!(
+                        "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
+                         first binds",
+                        GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+                    );
+                }
+                GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        GLOBAL_TABLE_INSIDE.set(true);
+        Some(held)
+    });
+    let Some(held) = held else {
+        return original(context, block);
     };
-    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_INSIDE.set(true);
     let result = original(context, block);
     GLOBAL_TABLE_INSIDE.set(false);
     drop(held);
@@ -1012,7 +1209,7 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
     let result = original(block, layout, table);
-    larp_hle::tablefill::filled(table, layout);
+    guard("descriptor_table_fill", || larp_hle::tablefill::filled(table, layout));
     result
 }
 
@@ -1124,7 +1321,7 @@ extern "system" fn ring_locked(ring: usize, lock: *mut u8) -> u64 {
         unsafe { std::mem::transmute(RING_LOCK.load(Ordering::Acquire)) };
     let result = original(ring, lock);
     if result & 0xff != 0 {
-        watched_ring_locked(ring, lock);
+        guard("gbuf_ring_lock_write", || watched_ring_locked(ring, lock));
     }
     result
 }
@@ -1173,12 +1370,14 @@ extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
     // SAFETY: as above, one argument; `rax` is passed back as it comes.
     let original: extern "system" fn(*mut u8) -> u64 =
         unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
-    // SAFETY: the lock the title passed, alive for this call.
-    let l = unsafe { lock_at(lock) };
-    larp_hle::wcheap::unlocking(l);
-    larp_hle::texevents::unlocking(Some(l.mode));
+    guard("tex_unlock", || {
+        // SAFETY: the lock the title passed, alive for this call.
+        let l = unsafe { lock_at(lock) };
+        larp_hle::wcheap::unlocking(l);
+        larp_hle::texevents::unlocking(Some(l.mode));
+    });
     let result = original(lock);
-    larp_hle::texevents::unlocking(None);
+    guard("tex_unlock", || larp_hle::texevents::unlocking(None));
     result
 }
 
@@ -1192,10 +1391,12 @@ extern "system" fn buffer_released(buffer: *const u8) -> u64 {
     // SAFETY: as above, one argument; `rax` passed back.
     let original: extern "system" fn(*const u8) -> u64 =
         unsafe { std::mem::transmute(BUFFER_RELEASE.load(Ordering::Acquire)) };
-    // SAFETY: the buffer the title passed, alive for this call.
-    let resource = unsafe { resource_at(buffer) };
-    larp_hle::pieces::ended(buffer as usize, resource.memory);
-    larp_hle::wcheap::buffer_releasing(resource);
+    guard("gbuf_release", || {
+        // SAFETY: the buffer the title passed, alive for this call.
+        let resource = unsafe { resource_at(buffer) };
+        larp_hle::pieces::ended(buffer as usize, resource.memory);
+        larp_hle::wcheap::buffer_releasing(resource);
+    });
     original(buffer)
 }
 
@@ -1205,9 +1406,9 @@ extern "system" fn ring_filled(ring: *mut u8, flags: u32, factory: *const u8) ->
     // SAFETY: as above, three arguments; `rax` passed back.
     let original: extern "system" fn(*mut u8, u32, *const u8) -> u64 =
         unsafe { std::mem::transmute(RING_FILL.load(Ordering::Acquire)) };
-    larp_hle::wcheap::ring_filling(true);
+    guard("gbuf_ring_fill", || larp_hle::wcheap::ring_filling(true));
     let result = original(ring, flags, factory);
-    larp_hle::wcheap::ring_filling(false);
+    guard("gbuf_ring_fill", || larp_hle::wcheap::ring_filling(false));
     result
 }
 
@@ -1219,9 +1420,9 @@ extern "system" fn taken_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u
     // SAFETY: the function as it was; `rax` passed back.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TAKEN_RINGS[N].load(Ordering::Acquire)) };
-    larp_hle::wcheap::taken_rings_making(true);
+    guard("a creation of taken rings", || larp_hle::wcheap::taken_rings_making(true));
     let result = original(a, b, c, d);
-    larp_hle::wcheap::taken_rings_making(false);
+    guard("a creation of taken rings", || larp_hle::wcheap::taken_rings_making(false));
     result
 }
 
@@ -1233,9 +1434,9 @@ extern "system" fn object_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: 
     // SAFETY: the function as it was; `rax` passed back.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(OBJECT_RINGS[N].load(Ordering::Acquire)) };
-    larp_hle::wcheap::object_rings_making(true);
+    guard("a creation of object rings", || larp_hle::wcheap::object_rings_making(true));
     let result = original(a, b, c, d);
-    larp_hle::wcheap::object_rings_making(false);
+    guard("a creation of object rings", || larp_hle::wcheap::object_rings_making(false));
     result
 }
 
@@ -1245,10 +1446,12 @@ extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
     // SAFETY: as above, one argument; `rax` passed back.
     let original: extern "system" fn(*const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_PARTS.load(Ordering::Acquire)) };
-    // SAFETY: the parts record the title passed, alive for this call.
-    let (memory, cpu_kind) =
-        unsafe { (parts.add(0x18).cast::<u64>().read_unaligned() as usize, parts.add(0x10).read()) };
-    larp_hle::wcheap::released(memory, cpu_kind);
+    guard("gbuf_release_parts", || {
+        // SAFETY: the parts record the title passed, alive for this call.
+        let (memory, cpu_kind) =
+            unsafe { (parts.add(0x18).cast::<u64>().read_unaligned() as usize, parts.add(0x10).read()) };
+        larp_hle::wcheap::released(memory, cpu_kind);
+    });
     original(parts)
 }
 
@@ -1391,11 +1594,14 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     // function as it was, which takes nothing and returns the mode in eax.
     let original: extern "system" fn() -> u32 = unsafe { std::mem::transmute(PICK_MODE.load(Ordering::Acquire)) };
     let picked = original();
-    // SAFETY: the title's global, a byte in its mapped image.
-    let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
-    larp_hle::dlss::mode_picked(picked, answered);
-    answered
+    // On a panic, the title's own pick.
+    guard_or("frame_upscaler_pick_mode", || picked, || {
+        // SAFETY: the title's global, a byte in its mapped image.
+        let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
+        let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
+        larp_hle::dlss::mode_picked(picked, answered);
+        answered
+    })
 }
 
 /// The title's viewport records, as addresses ([`camera_source`]).
@@ -1477,7 +1683,7 @@ static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 /// itself, which asks the upscaler's pick and render size, as does every
 /// callback of the reset after it.
 extern "system" fn reset_sizes() {
-    larp_hle::dlss::resetting();
+    guard("frame_reset_cb_output_render_size", larp_hle::dlss::resetting);
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
@@ -1498,8 +1704,11 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
-    original(fsr, width, height, out_width, out_height);
-    let (w, h) = larp_hle::dlss::render_size(out_width, out_height);
+    let theirs = original(fsr, width, height, out_width, out_height);
+    // On a panic, the title's own sizes and result.
+    let Some((w, h)) = guard("frame_upscaler_fsr_render_size", || Some(larp_hle::dlss::render_size(out_width, out_height))) else {
+        return theirs;
+    };
     // SAFETY: the two results the title's function has just written.
     unsafe {
         width.write(w);
@@ -1577,6 +1786,8 @@ static BVH_FREE: AtomicUsize = AtomicUsize::new(0);
 /// In place of `xmem_alloc_wc_256_or_break(size)`: a host buffer's card address
 /// (`larp_gpu::bvh::structure_block`), or what the function as it was makes, a block of the
 /// write-combined heap.
+// Not wrapped (`LARP_HOOK_CATCH`): the layer's part calls the title's
+// function from inside itself, and no catch may sit around a title call.
 extern "system" fn bvh_alloc(size: u64) -> u64 {
     larp_hle::bvh::structure_block(size, |size| {
         // SAFETY: the function as it was, which takes the size and returns the address.
@@ -1592,7 +1803,9 @@ extern "system" fn bvh_alloc(size: u64) -> u64 {
 /// the two frees, or returns what a test left in `rax`; the callers read in the database call
 /// it for nothing back), so 0 stands for it when it does not run.
 extern "system" fn bvh_freed(memory: u64) -> u64 {
-    if !larp_hle::bvh::structure_freed(memory) {
+    // On a panic the memory is not given back (it may be a buffer of the
+    // layer's, which the title's free must not see): a leak, not a crash.
+    if !guard("xmem_free_bvh", || larp_hle::bvh::structure_freed(memory)) {
         return 0;
     }
     // SAFETY: the function as it was, which takes the address; its `rax` is passed back.
@@ -1656,9 +1869,13 @@ static VIEW_POOL_FREE: AtomicUsize = AtomicUsize::new(0);
 /// `desc_view_free_slot_nocheck` leaves `rax` as it came when the view has
 /// no slot.
 extern "system" fn view_pool_freed(slot: u64) -> u64 {
-    larp_hle::view_slot_freeing(slot);
-    larp_hle::slotfree::defer(slot);
-    larp_hle::view_slot_freed(slot);
+    // Replaced whole (the title's push comes later, from `slotfree`): no
+    // title behaviour to fall back to halfway.
+    guard_replaced("desc_view_pool_free", || {
+        larp_hle::view_slot_freeing(slot);
+        larp_hle::slotfree::defer(slot);
+        larp_hle::view_slot_freed(slot);
+    });
     0
 }
 
@@ -1710,7 +1927,8 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::texture_drop())
+    // On a panic, the title's band (no levels dropped).
+    band.saturating_sub(guard("tex_stream_band_from_thresholds", larp_hle::cardmem::texture_drop))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -1747,7 +1965,7 @@ static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
     // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
     // read whole on this thread.
-    unsafe { larp_hle::settings::applying(settings as *mut u8) };
+    guard("frame_settings_mgr_apply", || unsafe { larp_hle::settings::applying(settings as *mut u8) });
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
@@ -1760,7 +1978,7 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
 #[cfg(feature = "diagnostics")]
 extern "system" fn settings_updated(manager: usize) -> u64 {
     // SAFETY: the title's settings manager.
-    unsafe { larp_hle::settings::updating(manager) };
+    guard("frame_settings_mgr_update", || unsafe { larp_hle::settings::updating(manager) });
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_UPDATE.load(Ordering::Acquire)) };
     original(manager)
@@ -1774,7 +1992,7 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
 extern "system" fn settings_asked(manager: usize) -> u64 {
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
-    unsafe { larp_hle::settings::asking(manager) };
+    guard("frame_settings_mgr_needs_update", || unsafe { larp_hle::settings::asking(manager) });
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)
@@ -1791,14 +2009,15 @@ extern "system" fn rain_collision_prepared(phase: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(RAIN_PREPARE.load(Ordering::Acquire)) };
     let result = original(phase);
     // SAFETY: the rain collision phase object, whose prepare this is.
-    unsafe { larp_hle::rainrange::prepared(phase) };
+    guard("pass_rain_collision_render_prepare_q", || unsafe { larp_hle::rainrange::prepared(phase) });
     result
 }
 
 /// In place of `pass_rain_collision_phase_get()` at the height map build's
 /// two calls: the load after each reads the copy's top or bottom.
 extern "system" fn rain_height_range_read() -> usize {
-    larp_hle::rainrange::read()
+    // Replaced at its call: no title behaviour to fall back to here.
+    guard_replaced("pass_rain_collision_phase_get (height map build)", larp_hle::rainrange::read)
 }
 
 /// Detours the rain collision phase's prepare and retargets the height
@@ -1833,16 +2052,33 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
             return;
         }
     }
+    let mut changed: Vec<usize> = Vec::new();
     for site in &r.reads {
         // SAFETY: a direct call of this exact image, compared above; the hook has the called
         // function's signature; no title code runs yet.
         match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, rain_height_range_read as *const () as usize) } {
-            Ok(()) => tracing::debug!("hook: the height map build's call at title+{:#x} reads the copied height range", site.rva),
-            Err(e) => panic!(
-                "the height map build's call at title+{:#x} not changed after it was compared: {e}; its two reads would \
-                 be of different ranges",
-                site.rva
-            ),
+            Ok(()) => {
+                changed.push(site.rva);
+                tracing::debug!("hook: the height map build's call at title+{:#x} reads the copied height range", site.rva);
+            }
+            Err(e) => {
+                // Its two reads would be of different ranges: the calls
+                // changed already are put back (it was a panic here).
+                tracing::error!(
+                    "hook: the height map build's call at title+{:#x} not changed after it was compared: {e}; the \
+                     calls changed before it are put back: {WITHOUT}",
+                    site.rva
+                );
+                for s in r.reads.iter().filter(|s| changed.contains(&s.rva)) {
+                    // SAFETY: the 5 bytes this loop wrote a moment ago at a call of this
+                    // image, put back as they were; no title code runs yet.
+                    let now = unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, 5) }.to_vec();
+                    if let Err(e) = unsafe { larp_loader::patch(base + s.rva, &now, &s.bytes) } {
+                        tracing::error!("hook: the height map build's call at title+{:#x} not put back: {e}", s.rva);
+                    }
+                }
+                return;
+            }
         }
     }
 }
@@ -1922,9 +2158,9 @@ extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64)
     use larp_hle::texevents::mips;
     // SAFETY: the function as it was (`mip_counts`).
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(0) };
-    let queued = mips::queued(texinfo as usize);
+    let queued = guard("tex_mip_job_add_entry_q", || mips::queued(texinfo as usize));
     let outcome = original(job, texinfo, target, prio);
-    mips::asked(texinfo as usize, target as u8, queued, outcome as u32);
+    guard("tex_mip_job_add_entry_q", || mips::asked(texinfo as usize, target as u8, queued, outcome as u32));
     outcome
 }
 
@@ -1936,14 +2172,16 @@ extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, fo
     // SAFETY: the function as it was (`mip_counts`).
     let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
     let result = original(class, slot, job, target, force);
-    larp_hle::texevents::mips::eligible(
-        class as u32,
-        slot as u16,
-        job as usize,
-        target as u8,
-        force as u8 != 0,
-        result as u8 != 0,
-    );
+    guard("tex_mip_request_eligible_q", || {
+        larp_hle::texevents::mips::eligible(
+            class as u32,
+            slot as u16,
+            job as usize,
+            target as u8,
+            force as u8 != 0,
+            result as u8 != 0,
+        )
+    });
     result
 }
 
@@ -1961,7 +2199,7 @@ extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) 
     };
     let before = read();
     let result = original(saved, shortfall, lo, hi);
-    larp_hle::texevents::mips::lowered(shortfall as i64, read().wrapping_sub(before));
+    guard("tex_stream_budget_lower_caps", || larp_hle::texevents::mips::lowered(shortfall as i64, read().wrapping_sub(before)));
     result
 }
 
@@ -1971,9 +2209,9 @@ extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) 
 extern "system" fn mip_expire(map: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
     let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(3) };
-    larp_hle::texevents::mips::expiring(true);
+    guard("tex_stream_records_expire_q", || larp_hle::texevents::mips::expiring(true));
     let result = original(map);
-    larp_hle::texevents::mips::expiring(false);
+    guard("tex_stream_records_expire_q", || larp_hle::texevents::mips::expiring(false));
     result
 }
 
@@ -1985,7 +2223,7 @@ extern "system" fn mip_release(handle: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(4) };
     // SAFETY: the title's handle dword, alive through its own call.
     if handle != 0 && unsafe { (handle as *const u32).read_unaligned() } & 0x1FFF_FFFF != 0 {
-        larp_hle::texevents::mips::released();
+        guard("tex_stream_handle_release", larp_hle::texevents::mips::released);
     }
     original(handle)
 }
@@ -1996,7 +2234,7 @@ extern "system" fn mip_release(handle: u64) -> u64 {
 extern "system" fn mip_record_init(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
     let original: extern "system" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(5) };
-    larp_hle::texevents::mips::record_made();
+    guard("tex_stream_record_init_q", larp_hle::texevents::mips::record_made);
     original(a, b, c, d, e, f, g)
 }
 
@@ -2008,7 +2246,7 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 = unsafe { mip_original(6) };
     // SAFETY: the title's owner, alive through its own call.
     let old = if owner != 0 { (unsafe { (owner as *const u8).add(13).read() } >> 4) & 7 } else { 4 };
-    larp_hle::texevents::mips::band_set(old, band as u8);
+    guard("tex_stream_owner_set_band", || larp_hle::texevents::mips::band_set(old, band as u8));
     original(owner, band)
 }
 
@@ -2069,34 +2307,40 @@ static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// its return address; the other argument registers are passed on as they
 /// come and `rax` is passed back.
 extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
-    use larp_hle::texevents::VideoSkip;
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
     let result = original(player, b, c, d);
+    guard("tex_bink_writeback_frame_planes", || planes_told(player));
+    result
+}
+
+/// [`planes_written_back`]'s part after the title's function.
+fn planes_told(player: u64) {
+    use larp_hle::texevents::VideoSkip;
     let field = |i: usize| VIDEO_FIELDS[i].load(Ordering::Relaxed);
     let [no_textures_at, state_at, playing, set_at, sets_at, set_stride, plane_stride, sets, planes] =
         std::array::from_fn(field);
     let p = player as *const u8;
     if p.is_null() {
-        return result;
+        return;
     }
     // SAFETY: the player the title passed, alive through its own call; the
     // offsets are the build's (`VideoPlanes`).
     let (no_textures, state) = unsafe { (p.add(no_textures_at).read(), p.add(state_at).read()) };
     if no_textures != 0 {
         larp_hle::texevents::video_skipped(VideoSkip::NoTextures);
-        return result;
+        return;
     }
     if usize::from(state) != playing {
         larp_hle::texevents::video_skipped(VideoSkip::NotPlaying);
-        return result;
+        return;
     }
     // SAFETY: as above.
     let set = unsafe { p.add(set_at).cast::<u32>().read_unaligned() };
     if set as usize >= sets {
         larp_hle::texevents::video_skipped(VideoSkip::SetIndex);
-        return result;
+        return;
     }
     let mut present = Vec::with_capacity(planes);
     for plane in 0..planes {
@@ -2110,7 +2354,6 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         }
     }
     larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
-    result
 }
 
 /// Detours the video player's write-back of a decoded frame's planes in
@@ -2204,6 +2447,7 @@ extern "system" fn speech_line_play(line: usize, params: usize) -> u64 {
         (names, ((params + 96) as *const u32).read(), ((params + 404) as *const u8).read())
     };
     let result = original(line, params);
+    guard("aud_speech_line_play_q", || {
     // SAFETY: as above; the sound the function stored, live unless its state is 6.
     let (sound, owner) = unsafe {
         let sound = ((line + 24) as *const usize).read();
@@ -2221,6 +2465,7 @@ extern "system" fn speech_line_play(line: usize, params: usize) -> u64 {
         owner = format_args!("{owner:#x}"),
         "speech line"
     );
+    });
     result
 }
 
@@ -2246,7 +2491,7 @@ extern "system" fn speech_prepare_sound(owner: usize, slot: usize, a3: usize) ->
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(PREPARE_SOUND.load(Ordering::Acquire)) };
     let result = original(owner, slot, a3);
-    speech_prepared("prepare", owner, slot, result as u32);
+    guard("aud_speech_prepare_sound_q", || speech_prepared("prepare", owner, slot, result as u32));
     result
 }
 
@@ -2255,7 +2500,7 @@ extern "system" fn speech_prepare_with_dsp(owner: usize, slot: usize, a3: usize)
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(PREPARE_WITH_DSP.load(Ordering::Acquire)) };
     let result = original(owner, slot, a3);
-    speech_prepared("prepare with DSP presets", owner, slot, result as u32);
+    guard("aud_speech_prepare_with_dsp_q", || speech_prepared("prepare with DSP presets", owner, slot, result as u32));
     result
 }
 

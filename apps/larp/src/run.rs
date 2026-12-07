@@ -40,6 +40,10 @@ pub fn run(
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
+        // And from a stall watcher while a wait of ours is open
+        // (`LARP_FEED_ON_STALL=report|1`; unset: nothing).
+        larp_hle::stallfeed::our_waits_from(larp_hle::stallfeed::layer_waits);
+        larp_hle::stallfeed::start(heartbeat);
     }
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -124,11 +128,24 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
+    // `LARP_PATCH_CLZERO` / `LARP_PATCH_WAITS` (off by default): console
+    // instructions replaced in the title's code at their first fault.
+    larp_loader::patches_start(image.base());
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // Panics in hook bodies caught and counted (`LARP_HOOK_CATCH=report|1`);
+    // its counters, and the record-set guards', in every crash report.
+    larp_hle::hookguard::start();
+    larp_loader::crash_lines_from(larp_hle::hookguard::crash_lines);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    // `LARP_STALL_STACKS`: states and stacks of every thread during a stall
+    // (and once in the crash report of a fatal exception during one).
+    larp_loader::crash_lines_from(larp_hle::stallstacks::crash_lines);
+    larp_hle::stallstacks::names_from(larp_hle::modules::waits::hook_names);
+    // The title watchdog's words (and `LARP_TITLE_STALL_HOLD`), for the known image only.
+    larp_hle::stallstacks::title_image(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -159,6 +176,43 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // `LARP_GRAPH_NODES=report` (unset: nothing placed): which node or child
+    // job a long task-graph join waited for. Report only. Also places
+    // `LARP_JOIN_WAKE=report|1|all` (unset: nothing placed), which shares
+    // the join's entry hook (larp-hle joinwake.rs).
+    // SAFETY: the image is mapped at its base and no title code runs yet.
+    unsafe { larp_hle::graphnodes::install(&hash, image.base()) };
+    // The range allocator's slot resize under its own lock
+    // (`LARP_RANGE_LOCK=report|1`; unset: nothing placed).
+    // SAFETY: the image is mapped at its base and no title code runs yet.
+    unsafe { larp_hle::rangelock::install(&hash, image.base()) };
+    // The stuck weather (`LARP_WEATHER_FIX=report|classic`; unset: nothing
+    // placed or read). Known build only, six sites compared first, all or
+    // nothing (after the cnf-source-2026-12-06e drop / ZiZc3's VI-Patch).
+    // SAFETY: the image is mapped at its base and no title code runs yet.
+    unsafe { crate::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // The moving benchmark (`LARP_DRIVE_BENCH=1`; unset: nothing installed or started).
+    // SAFETY: the image is mapped at its base and no title code runs yet.
+    unsafe { larp_hle::benchfly::install(image.base()) };
+    // Last of the hooks in the title's code, so that their byte checks see
+    // what every other hook left: the record-set guard
+    // (`LARP_RECSET_GUARD=report|1`), then its tripwire
+    // (`LARP_RECSET_CHECK=1|full|poison`). Unset: nothing is changed. Only
+    // for the build the hook tables know; every byte relied on is compared
+    // first and nothing is placed on a difference.
+    {
+        let known = larp_game::hooks::hooks(&hash).is_some();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image is mapped at its base, `size` bytes, and no
+        // title code runs yet.
+        unsafe {
+            larp_hle::recguard::install(image.base(), size, known);
+            larp_hle::recset::install(image.base(), size, known);
+        }
+        // `LARP_BUCKET_CANARY=report` (unset: nothing): reads the title's
+        // draw-bucket table once a frame; changes nothing.
+        larp_hle::titlewatch::canary_install(image.base(), known);
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -176,6 +230,8 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    larp_hle::hookguard::exit_summary();
+    crate::weather::exit_summary();
     Ok(())
 }
 

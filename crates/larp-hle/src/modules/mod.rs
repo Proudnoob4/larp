@@ -16,6 +16,8 @@ pub mod dsp;
 pub mod dstorage;
 pub mod files;
 pub mod gameinput;
+// (`LARP_HEAPL_KEEP`, 6 Dec: heap L's empty pages kept mapped; called from xmem.)
+pub mod heapkeep;
 pub mod kernel;
 pub mod lifecycle;
 pub mod media;

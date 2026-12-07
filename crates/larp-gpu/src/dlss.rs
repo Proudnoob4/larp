@@ -1276,6 +1276,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
+    // `LARP_COMPUTE_LIST_GATE` (`crate::computegate`): the evaluate draws and
+    // sets graphics state; a compute-type list continues on a direct part.
+    if !crate::list::go_direct(title_list, crate::computegate::Class::ForeignEvaluate) {
+        return FFX_ERROR;
+    }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
@@ -1342,6 +1347,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        crate::cardzones::own_all(list, "layer: upscaler evaluate (DLSS)"); // `LARP_CARD_TIMES=all`
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let result = {
             let _held = lock();

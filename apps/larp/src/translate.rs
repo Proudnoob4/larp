@@ -305,6 +305,17 @@ pub fn run(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
         t.replaced
     );
+    // `LARP_MESH_EXACT` set: mesh programs by count-plan class (and verify's form comparison)
+    if let Some(line) = larp_shader::emit::mesh_exact_summary() {
+        println!("{line}");
+    }
+    // `LARP_F16_NATIVE` set: the 16-bit float narrowings, in total and per program
+    if let Some(line) = larp_shader::emit::f16_native_summary() {
+        println!("{line}");
+        for l in larp_shader::emit::f16_native_programs() {
+            println!("{l}");
+        }
+    }
     let mut lines = t.lines;
     lines.sort();
     for l in lines {

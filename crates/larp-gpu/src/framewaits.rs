@@ -116,21 +116,23 @@ thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A call being timed ([`call`]).
-pub(crate) struct Timed(Option<(Call, Instant)>);
+/// A call being timed ([`call`]); with `LARP_SUBMIT_SPLIT`, an
+/// `ExecuteCommandLists` placed in its frame (`crate::reflex::split`).
+pub(crate) struct Timed(Option<(Call, Instant)>, #[allow(dead_code)] Option<crate::reflex::split::Execute>);
 
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
 pub(crate) fn call(what: Call) -> Timed {
+    let split = matches!(what, Call::Execute).then(crate::reflex::split::execute);
     if !crate::cardzones::times() || INSIDE.replace(true) {
-        return Timed(None);
+        return Timed(None, split);
     }
     match what {
         Call::Present => PRESENT_AT.store(now(), Relaxed),
         Call::Execute => happened(Then::Execute),
         _ => {}
     }
-    Timed(Some((what, Instant::now())))
+    Timed(Some((what, Instant::now())), split)
 }
 
 impl Drop for Timed {
@@ -245,9 +247,66 @@ thread_local! {
     static LAST_SLEEP: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
 }
 
+/// The title's waits that `LARP_SUBMIT_SPLIT` counts by place.
+pub use crate::reflex::split::TitleWait;
+
+/// Whether the title's waits are counted (`LARP_SUBMIT_SPLIT=report`;
+/// one cached load).
+pub fn waits_counted() -> bool {
+    crate::reflex::split::on()
+}
+
+/// (`LARP_SUBMIT_SPLIT`) The title waits (`kind`, from `at`: the return
+/// address's offset in its image, 0 below it); `wait` makes the call.
+/// Waits of 1 ms or more are counted by place; the caller checks
+/// [`waits_counted`] first.
+pub fn title_wait<R>(at: usize, kind: TitleWait, wait: impl FnOnce() -> R) -> R {
+    crate::reflex::split::title_wait(at, kind, wait)
+}
+
+/// A timed memory call of the title's ([`title_vm`]).
+pub use crate::reflex::split::Vm as TitleVm;
+
+/// (`LARP_SUBMIT_SPLIT`) The title's memory call (`XMemMapPhysicalPages`,
+/// its scattered form) begins: its time, by the caller's thread class, goes
+/// to the frame's `vm_*` columns when what this returns is dropped. Unset:
+/// one cached load.
+pub fn title_vm() -> TitleVm {
+    crate::reflex::split::vm()
+}
+
+/// A timed `XMemVirtualQuery` ([`title_vq`]).
+pub use crate::reflex::split::VqTimed as TitleVq;
+
+/// (`LARP_SUBMIT_SPLIT`) The title's `XMemVirtualQuery` begins: timed (by
+/// thread, region and the title's caller) until what this returns is
+/// dropped; tell it the region with `region`. Unset: one cached load.
+pub fn title_vq() -> TitleVq {
+    crate::reflex::split::vq(crate::reflex::split::Vq::Title)
+}
+
+/// The `VirtualQuery` places [`query_timed`] knows.
+pub use crate::reflex::split::Vq as QuerySite;
+
+/// (`LARP_SUBMIT_SPLIT`) A `VirtualQuery` at `site` begins: timed until what
+/// this returns is dropped. Unset: one cached load.
+pub fn query_timed(site: QuerySite) -> TitleVq {
+    crate::reflex::split::vq(site)
+}
+
+/// (`LARP_SUBMIT_SPLIT`) `larp-loader`'s console-instruction handler asked
+/// Windows about memory (`why`: 0 a writable region not remembered, 1 one
+/// whose uses ran out, 2 the next page's readability) for `ns`; the
+/// answer's region. Called in an exception handler: atomics and a
+/// try-lock only. Unset: one cached load.
+pub fn loader_query(why: u8, ns: u64, base: u64, size: u64) {
+    crate::reflex::split::loader_query(why, ns, base, size);
+}
+
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+    crate::reflex::split::title_thread_seen();
     if !crate::cardzones::times() {
         return sleep();
     }

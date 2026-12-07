@@ -227,6 +227,18 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
+    // LARP_MOUSE_CAPTURE=0 (ours; unset = upstream's capture): the mouse is
+    // never captured, hidden or held in the window (unattended flights, or
+    // a pad player who wants the cursor free).
+    static NEVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let never = *NEVER.get_or_init(|| {
+        let never = std::env::var("LARP_MOUSE_CAPTURE").is_ok_and(|v| v == "0");
+        if never {
+            tracing::info!("LARP_MOUSE_CAPTURE=0: the mouse is never captured for the look");
+        }
+        never
+    });
+    let on = on && !never;
     let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
         RAW_DX.store(0, Ordering::Relaxed);

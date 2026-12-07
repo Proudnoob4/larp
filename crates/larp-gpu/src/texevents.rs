@@ -456,6 +456,12 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// The state its texture is in before its first drain: the copy
+    /// destination it is made in, or the state of a parked texture taken
+    /// for it (`LARP_TEX_MAKE=recycle`, `crate::texheap::make::take`).
+    first: std::sync::atomic::AtomicI32,
+    /// `LARP_TEX_MAKE=ahead`: the worker made its texture.
+    ahead: AtomicBool,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -491,6 +497,11 @@ static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// [`Hosted::texture_noting`]: the make ran on this thread.
+    static MADE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
 pub(crate) enum Maker {
@@ -520,9 +531,25 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
+            first: std::sync::atomic::AtomicI32::new(D3D12_RESOURCE_STATE_COPY_DEST.0),
+            ahead: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
+    }
+
+    /// `LARP_TEX_MAKE=ahead`, on the worker (`crate::texheap::make::ahead`):
+    /// its texture made now, as the texture thread makes one, unless another
+    /// made it first.
+    pub(crate) fn make_ahead(&self) {
+        // (Whether the worker's call made it is said inside the make,
+        // `crate::texheap::make::on_worker`.)
+        let _ = self.texture(Maker::Thread);
+    }
+
+    /// The state its texture is in until a drain moves it ([`Hosted::first`]).
+    pub(crate) fn first_state(&self) -> D3D12_RESOURCE_STATES {
+        D3D12_RESOURCE_STATES(self.first.load(Relaxed))
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
@@ -575,15 +602,30 @@ impl Hosted {
         self.made
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+                // (`LARP_VIEW_HOLD` / `LARP_TEX_BEFORE_LOCK`: this thread ran the make.)
+                MADE_HERE.set(true);
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
+                // `LARP_TEX_MAKE`: the make timed (off: nothing).
+                crate::texheap::make::begin(by as u8, self.make_kind());
+                // `LARP_TEX_MAKE=recycle`: a parked texture of its shape (off: none).
+                let (texture, known) = match crate::texheap::make::take(self.make_kind(), &self.desc) {
+                    Some((texture, bytes, state)) => {
+                        self.first.store(state.0, Relaxed);
+                        (texture, Some(bytes))
+                    }
+                    None => {
+                        let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                            crate::texheap::make::end(false, &self.desc);
+                            NOT_MADE.fetch_add(1, Relaxed);
+                            return None;
+                        };
+                        (texture, None)
+                    }
                 };
                 // SAFETY: plain queries on a live resource and device.
                 let (made, bytes) = unsafe {
                     let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+                    (made, known.unwrap_or_else(|| host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes))
                 };
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
@@ -605,10 +647,43 @@ impl Hosted {
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
+                crate::texheap::make::end(true, &self.desc);
+                if crate::texheap::make::on_worker() {
+                    self.ahead.store(true, Relaxed);
+                    crate::texheap::make::ahead_made();
+                }
                 Some((texture, bytes))
             })
             .as_ref()
             .map(|(texture, _)| texture)
+    }
+
+    /// Its kind for `LARP_TEX_MAKE` (`crate::texheap::make`): a mip
+    /// handle's (described at a kept-store miss), a loaded handle's, or a
+    /// placed view's.
+    fn make_kind(&self) -> u8 {
+        if self.kind != MIP_HANDLE {
+            crate::texheap::make::KIND_PLACED
+        } else if self.rest.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0 != 0 {
+            crate::texheap::make::KIND_LOADED
+        } else {
+            crate::texheap::make::KIND_MIP
+        }
+    }
+
+    /// Whether no ask has made (or refused) its texture yet: a make may be
+    /// under way on another thread.
+    pub(crate) fn not_made_yet(&self) -> bool {
+        self.made.get().is_none()
+    }
+
+    /// [`Hosted::texture`] for `LARP_VIEW_HOLD` / `LARP_TEX_BEFORE_LOCK`
+    /// (`crate::viewhold`): also whether this call ran the make (else
+    /// another's make, or none, was found).
+    pub(crate) fn texture_noting(&self, by: Maker) -> (Option<&ID3D12Resource>, bool) {
+        MADE_HERE.set(false);
+        let texture = self.texture(by);
+        (texture, MADE_HERE.replace(false))
     }
 
     /// The texture if it was made.
@@ -672,6 +747,19 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
+        // `LARP_TEX_MAKE`: its shape noted (off: nothing).
+        crate::texheap::make::let_go(&self.desc);
+        // `LARP_TEX_MAKE=recycle`: a mip handle's texture is parked, in the
+        // state a drain left it in (else its first); off: handed back.
+        let state = if self.ready() { self.rest } else { self.first_state() };
+        if self.ahead.load(Relaxed) && !self.ready() {
+            crate::texheap::make::ahead_wasted();
+        }
+        let Some(texture) =
+            crate::texheap::make::park(self.make_kind(), &self.desc, texture, bytes, state, self.queued.load(Relaxed))
+        else {
+            return;
+        };
         // A running submission may still read it.
         crate::host::retire(texture);
     }
@@ -790,6 +878,8 @@ static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    // (`LARP_VIEW_HOLD` / `LARP_TEX_BEFORE_LOCK`: the lock order watched; off, none.)
+    let _in = crate::viewhold::in_registry();
     f(g.get_or_insert_with(Registry::default))
 }
 
@@ -1566,6 +1656,14 @@ pub(crate) fn peek_ready(view: &View) -> Option<bool> {
 /// handle with no texture yet.
 pub(crate) fn lookup(view: &View) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
     with_registry(|r| find(r, view)).take()
+}
+
+/// `LARP_TEX_BEFORE_LOCK=1` (`crate::descriptor::host` `HostHeap::make_ahead`):
+/// the registry's texture for `view` if it is not made yet ([`find`], counting
+/// nothing). The registry's lock is let go before this returns.
+pub(crate) fn unmade_for(view: &View) -> Option<Arc<Hosted>> {
+    let hosted = with_registry(|r| find(r, view).texture.ok().map(|(hosted, _)| hosted))?;
+    hosted.not_made_yet().then_some(hosted)
 }
 
 /// What the registry has for a record ([`find`]): the texture and the view

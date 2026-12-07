@@ -801,6 +801,21 @@ struct Entry {
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
 }
+
+/// The frame of the last bind of table entry `i`'s kept view plus one, 0
+/// none since its last let-go.
+pub(super) fn entry_used(i: u32) -> u64 {
+    entry_made(i).map_or(0, |e| e.used.load(Relaxed))
+}
+
+/// For the bound's line (`super::bound`): pages of [`TABLE`] and of
+/// [`PLACED_TABLE`] made, ended views and sets waiting, live lists, sets
+/// not ended.
+pub(super) fn bound_figures() -> [u64; 5] {
+    let pages = |t: &Table| t.0.iter().filter(|p| p.get().is_some()).count() as u64;
+    let (waiting, live) = ORDER.try_lock().map_or((0, 0), |o| (o.ended.len() as u64, o.live.len() as u64));
+    [pages(&TABLE), pages(&PLACED_TABLE), waiting, live, SETS[0].load(Relaxed)]
+}
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
@@ -1098,6 +1113,19 @@ pub(crate) struct Quick {
 pub(crate) fn quick(r: &Record) -> Option<Quick> {
     match r.generation >> KIND_SHIFT {
         0 => {
+            // (`LARP_CAP_GUARD=1`: a table entry's record of a view of
+            // per-frame memory carries its slot as a shape's does.)
+            // (With the guard every bind is a use of the entry, for its
+            // bound, `super::bound`.)
+            let guard = super::bound::guard();
+            if guard != super::bound::Guard::Off {
+                super::bound::touch(r.i);
+            }
+            if guard == super::bound::Guard::On
+                && let Some(c) = carried(r)
+            {
+                return Some(Quick { index: c.index, texture: false, carried: true });
+            }
             let key = entry_made(r.i)?.key.load(Acquire);
             let flags = (key >> 32) as u32;
             answers(key, r.generation).then_some(Quick {
@@ -1186,7 +1214,15 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
         return None;
     }
     let at = u64::from(lo) | u64::from(hi) << 32;
-    (bytes_words(r, at, len)[4] == check).then_some((at, len))
+    if bytes_words(r, at, len)[4] != check {
+        return None;
+    }
+    // (A table entry's record bound by its bytes: a use of the entry, for
+    // the bound, `super::bound`.)
+    if r.generation >> KIND_SHIFT == 0 && super::bound::guard() != super::bound::Guard::Off {
+        super::bound::touch(r.i);
+    }
+    Some((at, len))
 }
 
 /// The slot record `r` carries, if it carries one whose set has it still.
@@ -1342,20 +1378,140 @@ pub(crate) enum Got {
 /// list ends. Nothing is taken for the list: no lock of what is found, no
 /// reference count.
 pub(crate) fn take(r: &Record, live: &Live) -> Got {
+    if !super::bound::counting() {
+        return take_any(r, live);
+    }
+    let t0 = super::bound::ticks();
+    let got = take_any(r, live);
+    took(r, &got, super::bound::ticks().wrapping_sub(t0));
+    got
+}
+
+/// Whether `LARP_CAP_GUARD=1` is on (binds of a table entry's record by its
+/// carried words).
+fn guard_on() -> bool {
+    super::bound::guard() == super::bound::Guard::On
+}
+
+/// Counts a bind ([`take`]) by what it got, with its ticks (`super::bound`).
+fn took(r: &Record, got: &Got, ticks: u64) {
+    use super::bound::{C, add, add_n};
+    add_n(C::TicksAll, ticks);
+    let kind = r.generation >> KIND_SHIFT;
+    match got {
+        Got::Staged(t) => {
+            let placed = kind == 0 && matches!(t.view(), View::Placed(..));
+            match (t.made, t.found) {
+                (false, Found::Carried) => add(C::TakeCarried),
+                (false, Found::Table) if kind == 0 => {
+                    add(C::TakeTable);
+                    if placed {
+                        add(C::TakeTablePlaced);
+                    }
+                }
+                (false, Found::Table) => add(C::TakeEntry),
+                (false, Found::Fallback) => add(C::TakeFallback),
+                (true, Found::Table) if kind == 0 => {
+                    add(C::MadeTable);
+                    if placed {
+                        add(C::MadeTablePlaced);
+                        add_n(C::TicksMadePlaced, ticks);
+                    }
+                }
+                (true, Found::Table) => add(C::MadeEntry),
+                (true, _) => add(C::MadeFallback),
+            }
+            if t.made {
+                add_n(C::TicksMade, ticks);
+            }
+        }
+        Got::Direct(_) => add(C::TakeDirect),
+        Got::Refused(_) => add(C::TakeRefused),
+        Got::Gone => add(C::TakeGone),
+        Got::Other(_) => add(C::TakeOther),
+    }
+}
+
+fn take_any(r: &Record, live: &Live) -> Got {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
-        0 => take_kept(r.i, r.generation),
+        0 => {
+            use super::bound::{C, Guard, add, add_now, guard};
+            let guard = guard();
+            if guard != Guard::Off {
+                super::bound::touch(r.i);
+                // A table entry's record of a view of per-frame memory (the
+                // shapes full) that carries its slot: bound by it (`1`), or
+                // its view checked against the table's (`verify`).
+                if let Some(c) = carried(r)
+                    && let Some(taken) = take_carried(&c)
+                {
+                    if guard == Guard::On {
+                        add(C::GuardServed);
+                        return Got::Staged(taken);
+                    }
+                    add(C::GuardChecked);
+                    if view_at(r.i, r.generation).as_ref() != Some(taken.view()) {
+                        add_now(C::GuardDiffer);
+                    }
+                }
+                // A bind of a record whose entry the bound would have ended
+                // (`verify`): its view from the grave if the grave would
+                // still have it, else a null view (must be none).
+                if guard == Guard::Verify {
+                    let (marked, in_grave) = super::bound::marked(r.i);
+                    if marked == r.generation {
+                        if in_grave {
+                            add_now(C::BoundWouldRecover);
+                        } else {
+                            add_now(C::BoundUsed);
+                        }
+                    }
+                }
+            }
+            let got = take_kept(r.i, r.generation);
+            // (`1`: a bind of a record whose entry the bound ended and whose
+            // view the grave no longer has: must be none.)
+            // (Exact: an entry the bound ended is only ever given again to a
+            // placed view and moves its generation only by the bound.)
+            if guard == Guard::On && matches!(got, Got::Gone) && super::bound::marked(r.i).0 != 0 {
+                add_now(C::BoundUsed);
+                super::bound::age(super::bound::Ages::Lost, super::bound::since_end(r.i));
+            }
+            got
+        }
         PLACED => {
+            // (`LARP_VIEW_SHAPES=verify`: a record `1` would name by the
+            // ring has its ring view checked against its own.)
+            if super::setnames::mode() == super::setnames::Mode::Verify {
+                super::setnames::check(u64::from(r.generation) << 32 | u64::from(r.i), || view_at(r.i, r.generation));
+            }
             if let Some(c) = carried(r)
                 && let Some(taken) = take_carried(&c)
             {
                 return Got::Staged(taken);
             }
-            take_entry(r, true)
+            let got = take_entry(r, true);
+            // A record named by the ring whose slot was taken again: must be
+            // none (`super::setnames`).
+            if matches!(got, Got::Gone) && super::is_ring_named(r.i, r.generation) {
+                super::bound::add_now(super::bound::C::NameGone);
+            }
+            got
         }
         MIP => take_entry(r, true),
         _ => Got::Gone,
     }
+}
+
+/// (`LARP_VIEW_SHAPES`) Whether `view`, a placed buffer view, lies in the
+/// title's graphics heap (per-frame memory, as [`carry`] makes its slot).
+pub(super) fn per_frame(view: &View) -> bool {
+    let Some((start, end)) = range(view) else { return false };
+    with_mine(|m| {
+        m.begin();
+        within(&m.heap, start, end)
+    })
 }
 
 /// The staged view record `r` names, if there is one now; none made. For
@@ -1364,6 +1520,14 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
     debug_assert!(live.serial() != 0, "a staged view found for a list not live");
     match r.generation >> KIND_SHIFT {
         0 => {
+            if super::bound::guard() != super::bound::Guard::Off {
+                super::bound::touch(r.i);
+            }
+            if guard_on()
+                && let Some(taken) = carried(r).and_then(|c| take_carried(&c))
+            {
+                return Some(taken);
+            }
             let e = entry_made(r.i)?;
             let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
             Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
@@ -1828,29 +1992,51 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
 /// is made at its first use). Zero words for any other view, or one not
 /// made (no staging region yet, no slot free, refused).
 pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
-    let View::Placed(unordered, resource, desc) = view else { return [0; 5] };
+    let (words, how) = carry_counted(view, i, generation);
+    super::bound::carried(how);
+    words
+}
+
+/// [`carry`], with what it carried (`super::bound`).
+///
+/// With `LARP_CAP_GUARD`, a placed buffer view whose record is a table
+/// entry (the shapes full, `super::Views::shape`) carries as one named by
+/// its shape does: the slot of its view of per-frame memory, made now (its
+/// set and the record's words checked as for any), and with `1` the place
+/// of bytes of the fed heap (`verify` carries none: the draw names carried
+/// bytes whatever the record's kind). A view of a piece keeps none: its
+/// entry is found by a shape's record only.
+fn carry_counted(view: &View, i: u32, generation: u32) -> ([u32; 5], super::bound::Carry) {
+    use super::bound::{C, Carry, Guard};
+    let View::Placed(unordered, resource, desc) = view else { return ([0; 5], Carry::None) };
     let entry = |place: u64| {
         let r = Record { i, generation, carried: [0; 5] };
         match named(u64::from(generation) << 32 | u64::from(i), place) {
-            Some((entry, at)) => entry_words(&r, entry, at),
-            None => [0; 5],
+            Some((entry, at)) => (entry_words(&r, entry, at), Carry::Named),
+            None => ([0; 5], Carry::None),
         }
     };
+    let kind = generation >> KIND_SHIFT;
     if resource[0] != BUFFER {
-        let kind = generation >> KIND_SHIFT;
         return match range(view).filter(|_| !*unordered && (kind == PLACED || kind == MIP)) {
             Some((place, _)) => entry(place),
-            None => [0; 5],
+            None if kind == 0 && !*unordered => ([0; 5], Carry::Lost),
+            None => ([0; 5], Carry::None),
         };
     }
-    if generation >> KIND_SHIFT != PLACED {
-        return [0; 5];
+    let guard = super::bound::guard();
+    if kind != PLACED && (kind != 0 || guard == Guard::Off) {
+        return ([0; 5], if kind == 0 { Carry::Lost } else { Carry::None });
     }
-    let Some(range) = range(view) else { return [0; 5] };
+    let Some(range) = range(view) else { return ([0; 5], Carry::None) };
     // A view of a piece: the piece's release ends it (`crate::pieces`).
     if crate::pieces::holds(range.0, 1) {
+        if kind == 0 {
+            return ([0; 5], Carry::Lost);
+        }
         count(N::NamedPieces);
-        return entry(range.0);
+        let (words, _) = entry(range.0);
+        return (words, Carry::Pieces);
     }
     // A view of bytes of the fed heap: the record carries where they lie,
     // and no view of them is made here.
@@ -1858,33 +2044,49 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         Way::Unordered
     } else {
         match super::host::fed_bytes(resource, desc) {
-            Ok((at, len)) => {
+            Ok((at, len)) if kind == PLACED || guard == Guard::On => {
                 ways::add(Way::Bytes);
-                return bytes_words(&Record { i, generation, carried: [0; 5] }, at, len);
+                if kind == 0 {
+                    super::bound::add(C::GuardBytes);
+                }
+                return (bytes_words(&Record { i, generation, carried: [0; 5] }, at, len), Carry::Bytes);
+            }
+            Ok(_) => {
+                super::bound::add(C::GuardBytesWould);
+                return ([0; 5], Carry::Lost);
             }
             Err(super::host::NotFed::Typed) => Way::Typed,
             Err(super::host::NotFed::Outside) => Way::Outside,
         }
     };
     ways::add(way);
-    let Some(heap) = heap() else { return [0; 5] };
-    with_mine(|m| {
+    let Some(heap) = heap() else { return ([0; 5], Carry::None) };
+    let words = with_mine(|m| {
         m.begin();
         if !within(&m.heap, range.0, range.1) {
-            return [0; 5];
+            return None;
         }
         let Ok((framed, position)) = m.frame(heap, view.clone(), range) else {
-            return [0; 5];
+            return None;
         };
         count(N::Carried);
         #[cfg(feature = "diagnostics")]
         count(N::CarriedClass + memory_class(&m.heap, range));
         let r = Record { i, generation, carried: [0; 5] };
-        carried_words(
+        Some(carried_words(
             &r,
             &Carried { index: framed.index, slot: framed.slot, serial: m.set.serial, position },
-        )
-    })
+        ))
+    });
+    match words {
+        Some(words) => {
+            if kind == 0 {
+                super::bound::add(C::GuardFramed);
+            }
+            (words, Carry::Framed)
+        }
+        None => ([0; 5], Carry::None),
+    }
 }
 
 /// A thread's own: the staging slots it took and has not used, its set of
@@ -2118,6 +2320,7 @@ pub(crate) fn sweep() {
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    super::bound::tick();
     let now = frame + 1;
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.0.iter().enumerate() {

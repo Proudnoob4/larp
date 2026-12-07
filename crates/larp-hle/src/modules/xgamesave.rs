@@ -136,6 +136,10 @@ fn valid_container(name: &str) -> bool {
 struct Version {
     dir: PathBuf,
     number: u64,
+    /// The highest version number in the container, readable or not
+    /// (`LARP_SAVE_NEWEST=1`: a newer torn version keeps its number, so the
+    /// next commit goes above it); `number` otherwise.
+    highest: u64,
     name: String,
     display: String,
     /// Blob names; blob `i` is the file `i`.
@@ -177,9 +181,174 @@ fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
     (out.len() >= 2).then_some(out)
 }
 
+/// `LARP_SAVE_NEWEST` (ported from the newer source tree's save recovery):
+/// unset / `0`, today's rule ([`current`]: the newest numbered version is
+/// taken and every older one deleted first, so a torn newest version loses
+/// the container); `report`, today's rule, and a line before it when the
+/// newest version is not complete (what `1` would pick instead); `1`, the
+/// newest COMPLETE version is picked first and only versions older than it
+/// are deleted ([`current_newest`]). Never deletes anything today's rule
+/// would keep.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SaveNewest {
+    Off,
+    Report,
+    On,
+}
+
+fn save_newest() -> SaveNewest {
+    static MODE: std::sync::OnceLock<SaveNewest> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_SAVE_NEWEST").as_deref().map(str::trim) {
+            Err(_) | Ok("") | Ok("0") => SaveNewest::Off,
+            Ok("report") => SaveNewest::Report,
+            Ok("1") => SaveNewest::On,
+            Ok(other) => {
+                tracing::warn!("saves: LARP_SAVE_NEWEST={other} is none of report and 1; off");
+                SaveNewest::Off
+            }
+        };
+        if mode != SaveNewest::Off {
+            tracing::info!(
+                mode = ?mode,
+                "saves (LARP_SAVE_NEWEST): {}",
+                if mode == SaveNewest::On {
+                    "the newest complete version is read; only older versions are removed; a line for every version \
+                     passed over as incomplete"
+                } else {
+                    "report: a line when the newest version is not complete; today's rule is kept"
+                }
+            );
+        }
+        mode
+    })
+}
+
+/// A version number as the newer tree reads it: `v` and digits, no leading zero.
+fn version_number(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix('v')?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Version `number`'s manifest names (container, display, blobs) if the
+/// version is complete: its manifest reads, names this container, and
+/// every blob file is there; else why not. Reads only.
+fn complete_version(dir: &Path, number: u64) -> std::io::Result<Result<(String, String, Vec<String>), &'static str>> {
+    let path = dir.join(format!("v{number}"));
+    let manifest = match std::fs::read(path.join(MANIFEST)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Err("no manifest")),
+        Err(e) => return Err(e),
+    };
+    let Some(mut names) = parse_manifest(&manifest) else { return Ok(Err("manifest unreadable")) };
+    let blobs = names.split_off(2);
+    let Ok([name, display]) = <[String; 2]>::try_from(names) else { return Ok(Err("manifest unreadable")) };
+    let expected = container_dir(Path::new(""), &name);
+    if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
+        return Ok(Err("manifest names another container"));
+    }
+    for b in 0..blobs.len() {
+        match std::fs::metadata(path.join(b.to_string())) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Ok(Err("a blob is not a file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Err("a blob is missing")),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Ok((name, display, blobs)))
+}
+
+/// `LARP_SAVE_NEWEST=1`: the newest complete committed version; versions
+/// older than it, and unfinished ones (`v<n>.new`), are removed; newer
+/// versions that are not complete are left on disk (a line for each) and
+/// keep their number ([`Version::highest`]).
+fn current_newest(dir: &Path) -> std::io::Result<Option<Version>> {
+    let mut committed = Vec::new();
+    let mut highest = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        if let Some(n) = version_number(&file) {
+            highest = highest.max(n);
+            if entry.file_type()?.is_dir() {
+                committed.push(n);
+            }
+        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    committed.sort_unstable_by(|a, b| b.cmp(a));
+    for (i, &number) in committed.iter().enumerate() {
+        let (name, display, blobs) = match complete_version(dir, number)? {
+            Ok(found) => found,
+            Err(why) => {
+                tracing::warn!(
+                    container = %dir.display(),
+                    version = number,
+                    why,
+                    "saves (LARP_SAVE_NEWEST): a version passed over as incomplete (left on disk); an older one is tried"
+                );
+                continue;
+            }
+        };
+        for old in &committed[i + 1..] {
+            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+        }
+        if i > 0 {
+            tracing::warn!(
+                container = %dir.display(),
+                version = number,
+                newer_incomplete = i,
+                "saves (LARP_SAVE_NEWEST): read the newest complete version, not the newest"
+            );
+        }
+        return Ok(Some(Version { dir: dir.join(format!("v{number}")), number, highest, name, display, blobs }));
+    }
+    if highest == 0 {
+        Ok(None)
+    } else {
+        tracing::warn!(container = %dir.display(), "saves (LARP_SAVE_NEWEST): no complete committed version");
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
+    }
+}
+
+/// `LARP_SAVE_NEWEST=report`: before today's rule, says whether the newest
+/// version is complete and, if not, which version `1` would read. Reads only.
+fn report_newest(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut committed: Vec<u64> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| version_number(&e.file_name().to_string_lossy()))
+        .collect();
+    committed.sort_unstable_by(|a, b| b.cmp(a));
+    let Some(&newest) = committed.first() else { return };
+    if matches!(complete_version(dir, newest), Ok(Ok(_))) {
+        return;
+    }
+    let would = committed.iter().skip(1).copied().find(|&n| matches!(complete_version(dir, n), Ok(Ok(_))));
+    tracing::warn!(
+        container = %dir.display(),
+        newest,
+        would_read = ?would,
+        older_versions_today_deletes = committed.len() - 1,
+        "saves (LARP_SAVE_NEWEST=report): the newest version is not complete; today's rule reads it and deletes every \
+         older one, LARP_SAVE_NEWEST=1 would read would_read"
+    );
+}
+
 /// The container's newest committed version, if any. Removes what a crash
 /// left: unfinished versions and older ones.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+    match save_newest() {
+        SaveNewest::On => return current_newest(dir),
+        SaveNewest::Report => report_newest(dir),
+        SaveNewest::Off => {}
+    }
     let mut committed = Vec::new();
     for entry in std::fs::read_dir(dir)?.flatten() {
         let file = entry.file_name();
@@ -205,6 +374,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     Ok(Some(Version {
         dir: version,
         number,
+        highest: number,
         name,
         display,
         blobs,
@@ -461,7 +631,10 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let number = current.as_ref().map_or(1, |v| v.number + 1);
+        // (`highest` is `number` but under `LARP_SAVE_NEWEST=1`.)
+        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.max(v.number).checked_add(1)) else {
+            return io_error(&self.dir, &std::io::Error::other("save version number overflow"));
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }

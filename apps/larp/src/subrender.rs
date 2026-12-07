@@ -40,6 +40,25 @@
 //! track slots for all its contexts (the render thread's and five threads'
 //! two each are eleven).
 //!
+//! What the twelve are (headless lookup 6 Dec, `re\notes\lookup-6dec-
+//! async-slots.md`): every context takes a context index from a 16-bit
+//! mask (title+0x75E7EB8, `FUN_145eb21b0`; freed by `FUN_1424751c0`), kept
+//! at context+0x12190 and used as the place in a 12-entry array of every
+//! texture's state record (+0x50, the epoch the context last touched it)
+//! and by some 460 other instructions; a second context takes an id 5 to
+//! 10 from a byte mask set to 0x3F (title+0x75E7C15, `FUN_141c2b790`),
+//! which names its timeline in the async queue object (six arrays of
+//! 0x210), its fence object (a table of eleven at title+0x68929D0) and the
+//! range test of the fence waits (ids 5 to 10). An empty mask is not
+//! refused: the index becomes -1 and the id 4 (a compute queue's). Eight
+//! recorders with async compute need 18 indices and 9 ids: both masks
+//! overflow their types, so the growth is two allocators replaced and
+//! every table above made longer. `LARP_ASYNC_COMPUTE=1` asks for it and,
+//! until that growth is in the table for this build, says what is missing
+//! and leaves async compute off; `report` counts the title's async
+//! decisions and reads the masks and the recorders' contexts every 5 s
+//! ([`async_watch`]).
+//!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
@@ -641,6 +660,11 @@ fn asked(most: usize) -> Option<usize> {
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
 pub fn recording_threads(blake3_hex: &str, base: usize) {
+    threads(blake3_hex, base);
+    async_watch(blake3_hex, base);
+}
+
+fn threads(blake3_hex: &str, base: usize) {
     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
@@ -791,7 +815,175 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
+    if async_mode() == AsyncMode::On {
+        // The growth the eight recorders' contexts need is not in the
+        // table for this build (module notes): what keeps async compute
+        // on would hand out index -1 and id 4.
+        tracing::warn!(
+            "async compute: LARP_ASYNC_COMPUTE=1 with {threads} recorders needs {} context indices (the title has 12, \
+             a 16-bit mask) and {} second-context ids (the title has 6, ids 5-10 of a byte mask); the growth (both \
+             allocators, the state records' epoch array, the async queue's timelines, the fence table and its range \
+             test) is not in place for this build: async compute stays off",
+            2 * (threads + 1),
+            threads + 1
+        );
+    }
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+/// `LARP_ASYNC_COMPUTE`: unset, `report` or `1` (module notes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsyncMode {
+    Off,
+    Report,
+    On,
+}
+
+fn async_mode() -> AsyncMode {
+    static MODE: OnceLock<AsyncMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_ASYNC_COMPUTE").as_deref().map(str::trim) {
+        Err(_) | Ok("") | Ok("0") => AsyncMode::Off,
+        Ok("report") => AsyncMode::Report,
+        Ok("1") => AsyncMode::On,
+        Ok(other) => {
+            tracing::warn!("async compute: LARP_ASYNC_COMPUTE={other} is not report or 1; off");
+            AsyncMode::Off
+        }
+    })
+}
+
+/// The title's addresses the watch reads (this build only: placed where
+/// the recording threads' table is known for the build's hash), offsets in
+/// the image: the query "may this pass kind run async" (`FUN_14522dda0(mask)
+/// -> bool`, 16 callers), the async switch byte, the mask of the pass kinds
+/// it lets run async, the two masks of free slots, the recorders' count and
+/// their table (by thread, 64 bytes: +0x28 the graphics context, +0x30 the
+/// second one).
+const ASYNC_QUERY_RVA: usize = 0x522_DDA0;
+const ASYNC_SWITCH_RVA: usize = 0xA94_3959;
+const ASYNC_KINDS_RVA: usize = 0x76B_8FE0;
+const SECOND_IDS_RVA: usize = 0x75E_7C15;
+const CONTEXT_INDICES_RVA: usize = 0x75E_7EB8;
+const RECORDERS_COUNT_RVA: usize = 0x9C3_D660;
+const RECORDERS_RVA: usize = 0x9C3_D670;
+
+static ASYNC_QUERY: AtomicUsize = AtomicUsize::new(0);
+static WATCH_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Since the last line: queries, answered async, would be async with the
+/// switch on (the title's own first test: every kind asked is in its mask).
+static QUERIES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// When the last line was printed, in ms from the first query.
+static LINE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// In place of the title's "may this pass kind run async" query: the
+/// query, counted, and every 5 s the line.
+extern "system" fn async_query(mask: usize, b: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(ASYNC_QUERY.load(Ordering::Acquire)) };
+    let result = original(mask, b, c, d);
+    let base = WATCH_BASE.load(Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    QUERIES[0].fetch_add(1, Relaxed);
+    if result & 0xFF != 0 {
+        QUERIES[1].fetch_add(1, Relaxed);
+    }
+    // SAFETY: a 32-bit global of the image.
+    let kinds = unsafe { ((base + ASYNC_KINDS_RVA) as *const u32).read_volatile() };
+    if !kinds & mask as u32 == 0 {
+        QUERIES[2].fetch_add(1, Relaxed);
+    }
+    async_line(base);
+    result
+}
+
+/// The watch's line, at most every 5 s: the queries since the last, the
+/// free slots of the two masks, and the recorders' contexts read now.
+fn async_line(base: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let last = LINE_MS.load(Relaxed);
+    if now < last + 5_000 || LINE_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let q = QUERIES.each_ref().map(|c| c.swap(0, Relaxed));
+    // SAFETY: globals of the image, and the recorders' table (moved or
+    // not) with the contexts the title made, which live as long as it runs;
+    // each pointer is tested before it is read through.
+    let (switch, ids_free, indices_free, recorders, past, outside) = unsafe {
+        let switch = ((base + ASYNC_SWITCH_RVA) as *const u8).read_volatile();
+        let ids = ((base + SECOND_IDS_RVA) as *const u8).read_volatile();
+        let indices = ((base + CONTEXT_INDICES_RVA) as *const u16).read_volatile();
+        let recorders = ((base + RECORDERS_COUNT_RVA) as *const u32).read_volatile().min(16) as usize;
+        let table = LIVE
+            .get()
+            .and_then(|live| live.table.tables.iter().position(|t| t.rva == RECORDERS_RVA).map(|i| live.homes[i]))
+            .unwrap_or(base + RECORDERS_RVA);
+        let (mut past, mut outside) = (0u32, 0u32);
+        for k in 0..recorders {
+            let row = table + k * 64;
+            for (at, second) in [(0x28, false), (0x30, true)] {
+                let context = (row as *const u8).add(at).cast::<usize>().read_volatile();
+                if context == 0 {
+                    continue;
+                }
+                let index = ((context + 0x12190) as *const u32).read_volatile();
+                if index >= 12 && index != 0x8080_8080 {
+                    past += 1;
+                }
+                if second {
+                    let id = ((context + 0x12300) as *const u8).read_volatile();
+                    if !(5..=10).contains(&id) {
+                        outside += 1;
+                    }
+                }
+            }
+        }
+        (switch, ids.count_ones(), indices.count_ones(), recorders, past, outside)
+    };
+    tracing::info!(
+        "async compute (LARP_ASYNC_COMPUTE={:?}): {recorders} recorders, the title's switch {switch}; in 5 s: {} \
+         queries of a pass kind's async, {} answered async, {} would be with the switch on (the title's pass-kind \
+         mask); free now: second-context ids {ids_free} of 6 (5-10), context indices {indices_free} of 12; with \
+         async on these recorders need {} ids and {} indices; must be 0: recorders' contexts with an index past \
+         the 12-entry tables {past}, second contexts with an id outside 5-10 {outside} (the lists and dispatches \
+         a frame on the title's compute queues: the compute queue line)",
+        async_mode(),
+        q[0],
+        q[1],
+        q[2],
+        recorders + 1,
+        2 * (recorders + 1),
+    );
+}
+
+/// `LARP_ASYNC_COMPUTE` set: the title's async query counted
+/// ([`async_query`]), for the build whose recording threads' table is
+/// known. Placed after the arrays moved, before the title runs.
+fn async_watch(blake3_hex: &str, base: usize) {
+    if async_mode() == AsyncMode::Off {
+        return;
+    }
+    if larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender).is_none() {
+        tracing::warn!("async compute: no table for this build; LARP_ASYNC_COMPUTE has no watch");
+        return;
+    }
+    WATCH_BASE.store(base, Ordering::Relaxed);
+    // SAFETY: the image at `base` is this build (its hash); no title code
+    // has run; the detour decodes the function it is placed in.
+    let placed = unsafe { larp_loader::function_ends(base, &[ASYNC_QUERY_RVA as u32]) }
+        .first()
+        .copied()
+        .flatten()
+        .ok_or_else(|| "no function there".to_string())
+        .and_then(|end| unsafe {
+            larp_loader::detour_found(base + ASYNC_QUERY_RVA, base + end as usize, async_query as *const () as usize, &ASYNC_QUERY)
+                .map_err(|e| e.to_string())
+        });
+    match placed {
+        Ok(()) => tracing::info!("async compute: the title's async query watched (LARP_ASYNC_COMPUTE={:?})", async_mode()),
+        Err(e) => tracing::warn!("async compute: the title's async query at title+{ASYNC_QUERY_RVA:#x} not watched: {e}"),
+    }
 }

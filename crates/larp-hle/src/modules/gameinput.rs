@@ -670,7 +670,8 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
+        let (mut pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
+        crate::benchfly::pad_hold(&mut pad.buttons, &mut pad.left_y, A); // LARP_DRIVE_BENCH's presses (off: one load)
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);

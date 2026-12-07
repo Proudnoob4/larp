@@ -60,6 +60,25 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+/// `LARP_FEED_MERGE` (heapfeed\merge.rs).
+mod merge;
+
+/// Whether `LARP_FEED_MERGE` is set (`crate::submitphases` keeps its rows).
+pub(crate) fn merge_on() -> bool {
+    merge::mode() != merge::Mode::Off
+}
+
+/// `LARP_FEED_MERGE`'s mode in words, for the report's lines.
+pub(crate) fn merge_words() -> &'static str {
+    match merge::mode() {
+        merge::Mode::Off => "off",
+        merge::Mode::Report => "report",
+        merge::Mode::Verify => "verify",
+        merge::Mode::Live => "1",
+        merge::Mode::Ab => "ab",
+    }
+}
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -192,7 +211,15 @@ struct Queued {
     arena: Option<usize>,
     at: u64,
     len: u64,
+    /// `LARP_HEAP_FEED_CUT=report`: frames the render thread had begun when
+    /// it was queued (`crate::submitphases::stamp`, 0 without), and its
+    /// announcement ([`Event`] as u8; [`FILL`] the first fill).
+    frame: u64,
+    event: u8,
 }
+
+/// [`Queued::event`] of the first fill.
+const FILL: u8 = EVENTS as u8;
 
 /// The card buffer and what it is of.
 struct Heap {
@@ -325,7 +352,7 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>, event: u8) -> Result<(), Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -337,12 +364,12 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, frame: crate::submitphases::stamp(), event });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, frame: crate::submitphases::stamp(), event });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -378,7 +405,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Err(want) = feed.queue(start, start, end, &mut made, FILL) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -514,7 +541,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                match feed.queue(start, a, b, &mut made, event as u8) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -1602,13 +1629,31 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
+/// `LARP_FEED_MERGE`: one send's plan counted (`plan_ns`: the plan's time
+/// where it is the report's own, 0 where it is part of the send).
+fn merge_counted(plan: &merge::Plan<'_>, plan_ns: u64) {
+    let bytes: u64 = plan.pieces.iter().map(|p| p.len).sum();
+    let near = merge::joined_with_gaps(&plan.pieces, LIE_NEAR);
+    let close = merge::joined_with_gaps(&plan.pieces, LIE_CLOSE);
+    crate::submitphases::merge_planned(
+        [plan.kept, plan.kept_bytes, plan.pieces.len() as u64, bytes, near.0, near.1, close.0, close.1],
+        plan_ns,
+    );
+}
+
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
+    // `LARP_SUBMIT_PHASES=report`: the lock's wait and `copy_send` timed.
+    let phases = crate::submitphases::on();
     let (queued, buffer) = {
+        let asked = phases.then(std::time::Instant::now);
         let mut feed = feed();
+        if let Some(t) = asked {
+            crate::submitphases::feed_locked(t.elapsed().as_nanos() as u64);
+        }
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
@@ -1623,18 +1668,80 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     if crate::cardzones::times() {
         lie(&queued);
     }
-    let copies: Vec<CopyUp> = queued
-        .iter()
-        .map(|q| CopyUp {
-            class: CopyClass::Heap,
-            to: buffer.clone(),
-            from: q.buffer.clone(),
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
-        .collect();
-    host.copy_send(number, &copies);
+    // `LARP_HEAP_FEED_CUT=report`: what a frame cut would hold back of
+    // these (nothing is).
+    if crate::submitphases::cut_report() {
+        let seen: Vec<crate::submitphases::CopySeen> = queued
+            .iter()
+            .map(|q| crate::submitphases::CopySeen { frame: q.frame, event: q.event, at: q.at, len: q.len })
+            .collect();
+        crate::submitphases::cut_seen(&seen, |c| crate::host::copy_runs(c).len());
+    }
+    // `LARP_FEED_MERGE`: the plan sent (verify, 1, every other send with
+    // ab), or planned beside today's path and counted (report).
+    let mode = merge::mode();
+    let merged = match mode {
+        merge::Mode::Verify | merge::Mode::Live => true,
+        merge::Mode::Ab => {
+            static TURN: AtomicU64 = AtomicU64::new(0);
+            TURN.fetch_add(1, Ordering::Relaxed) % 2 == 0
+        }
+        merge::Mode::Off | merge::Mode::Report => false,
+    };
+    if merged {
+        // Timed from the plan on: it stands where `copy_runs` stands today.
+        let t = std::time::Instant::now();
+        let plan = merge::plan(&queued);
+        host.copy_send_disjoint(number, &buffer, &plan.pieces);
+        let ns = t.elapsed().as_nanos() as u64;
+        let queued_bytes: u64 = queued.iter().map(|q| q.len).sum();
+        if phases {
+            crate::submitphases::feed_sent(ns, queued.len() as u64, queued_bytes);
+        }
+        crate::submitphases::merge_sent(true, ns, queued.len() as u64);
+        merge_counted(&plan, 0);
+        if mode == merge::Mode::Verify {
+            let t = std::time::Instant::now();
+            let c = merge::check(&queued, &plan);
+            crate::submitphases::merge_checked(
+                [c.not_covered, c.not_last, c.overlapping, c.extra, c.copies, c.bytes],
+                t.elapsed().as_nanos() as u64,
+            );
+        }
+    } else {
+        if mode == merge::Mode::Report {
+            let t = std::time::Instant::now();
+            let plan = merge::plan(&queued);
+            merge_counted(&plan, t.elapsed().as_nanos() as u64);
+        }
+        // With `LARP_FEED_MERGE` set, today's path is timed from its copy
+        // records on, their release included, as the plan's path is.
+        let early = (mode != merge::Mode::Off).then(std::time::Instant::now);
+        let copies: Vec<CopyUp> = queued
+            .iter()
+            .map(|q| CopyUp {
+                class: CopyClass::Heap,
+                to: buffer.clone(),
+                from: q.buffer.clone(),
+                offset: q.offset,
+                at: q.at,
+                len: q.len,
+            })
+            .collect();
+        let sending = phases.then(std::time::Instant::now);
+        host.copy_send(number, &copies);
+        let (n, bytes) = (copies.len() as u64, copies.iter().map(|c| c.len).sum::<u64>());
+        drop(copies);
+        if let Some(t) = early.or(sending) {
+            let ns = t.elapsed().as_nanos() as u64;
+            if early.is_some() {
+                crate::submitphases::merge_sent(false, ns, n);
+            }
+            if phases {
+                crate::submitphases::feed_sent(ns, n, bytes);
+            }
+        }
+    }
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {

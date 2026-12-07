@@ -431,7 +431,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = std::env::var("LARP_STORAGE_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).map(|n| n.min(64)).inspect(|n| tracing::info!(workers = n, "dstorage: LARP_STORAGE_WORKERS sets the pool")).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -441,8 +441,11 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
+        // `LARP_BULK_CORES`: the pool and the mask its workers take.
+        super::placement::bulk_pool("dstorage", started);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
+        larp_gpu::stallstacks::lines_from(stall_lines); // `LARP_STALL_STACKS`
     });
     Some(scheduler)
 }
@@ -472,8 +475,68 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// When requests were last submitted and last finished
+/// (`larp_gpu::stallstacks` clock, ms; kept with `LARP_STALL_STACKS`).
+static LAST_SUBMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_FINISH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The stall report's lines (`LARP_STALL_STACKS`): every queue's requests
+/// not yet finished, if the scheduler's lock is free (it never waits).
+fn stall_lines(out: &mut dyn FnMut(String)) {
+    let Some(scheduler) = scheduler() else { return };
+    let now = larp_gpu::stallstacks::now_ms();
+    let ago = |at: &std::sync::atomic::AtomicU64| match at.load(Ordering::Relaxed) {
+        0 => "never".to_owned(),
+        at => format!("{} ms ago", now.saturating_sub(at)),
+    };
+    let lanes = match scheduler.lanes.try_lock() {
+        Ok(lanes) => lanes,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            out(format!(
+                "dstorage: the scheduler's lock is held; last submit {}, last finish {}",
+                ago(&LAST_SUBMIT),
+                ago(&LAST_FINISH)
+            ));
+            return;
+        }
+    };
+    let open: Vec<_> = lanes.lanes.iter().filter(|(_, l)| l.entries() > 0).collect();
+    out(format!(
+        "dstorage: {} queues, {} with requests open; staging {} of {} bytes held{}; last submit {}, last finish {}",
+        lanes.lanes.len(),
+        open.len(),
+        lanes.staged,
+        lanes.staging,
+        if lanes.starved { ", a start waits for staging" } else { "" },
+        ago(&LAST_SUBMIT),
+        ago(&LAST_FINISH)
+    ));
+    let age = |s: Option<Stamp>| match s.and_then(Stamp::ms_ago) {
+        Some(ms) => format!(" (oldest {ms} ms)"),
+        None => String::new(),
+    };
+    for (id, l) in open {
+        out(format!(
+            "dstorage:   queue {id} (class {}{}): not submitted {}, reads waiting for a worker {}{}, running {}, status entries pending {}{}, failures {}",
+            l.class,
+            if l.closed { ", closed" } else { "" },
+            l.unsubmitted.len(),
+            l.reads.len(),
+            age(l.reads.front().map(|r| r.2)),
+            l.running.len(),
+            l.statuses.len(),
+            age(l.statuses.front().map(|s| s.1.submitted)),
+            l.failures.len()
+        ));
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    // Off the fast cores where `LARP_BULK_CORES` asks (`placement`); with
+    // `after_warm` at the first job after the warm.
+    super::placement::bulk_thread("dstorage");
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -481,6 +544,7 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        super::placement::bulk_thread("dstorage");
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // A read into a mip handle's transient buffer: its bytes are in
@@ -493,6 +557,7 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        larp_gpu::stallstacks::stamp(&LAST_FINISH); // `LARP_STALL_STACKS`
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -571,6 +636,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        larp_gpu::stallstacks::stamp(&LAST_SUBMIT); // `LARP_STALL_STACKS`
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -1098,7 +1164,55 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 
 /// The tables larp ships with.
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    let tables = Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))?;
+    bcpack_fix_report_start(&tables);
+    Ok(tables)
+}
+
+/// `LARP_BCPACK_FIX` (report or 1): the mode and the BC7 dictionary entries
+/// the two readings give differently, once; then every 20 s that decoded
+/// BC7 blocks, how many built their indices on a dictionary entry and on
+/// one of those that differ (blocks served from the decoded store are not
+/// decoded, so not counted). Off: nothing.
+fn bcpack_fix_report_start(tables: &Tables) {
+    let mode = bcpack::bc7_fix();
+    if mode == bcpack::Bc7Fix::Off {
+        return;
+    }
+    let name = if mode == bcpack::Bc7Fix::Live { "1" } else { "report" };
+    let (differ, all) = tables.bc7_entries_differing();
+    tracing::info!(
+        "BCPack BC7 fix (LARP_BCPACK_FIX={name}): dictionary indices read {}; {differ} of {all} BC7 dictionary entries \
+         read differently by the two readings; a line every 20 s that decoded BC7 blocks",
+        if mode == bcpack::Bc7Fix::Live { "the console's way (32 words)" } else { "as before (31 words, one pixel early)" },
+    );
+    let spawned = std::thread::Builder::new().name("larp-bcpack-report".into()).spawn(move || {
+        let mut total = [0u64; 3];
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            let n = bcpack::bc7_fix_counts();
+            if n[0] == 0 {
+                continue;
+            }
+            for (t, v) in total.iter_mut().zip(n) {
+                *t += v;
+            }
+            tracing::info!(
+                "BCPack BC7 fix (LARP_BCPACK_FIX={name}): last 20 s BC7 blocks decoded {}, indices on a dictionary entry {}, \
+                 on one the readings differ in {} ({}); since start {} / {} / {}",
+                n[0],
+                n[1],
+                n[2],
+                if mode == bcpack::Bc7Fix::Live { "decoded the console's way" } else { "would change with =1" },
+                total[0],
+                total[1],
+                total[2],
+            );
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "BCPack BC7 fix: the report thread was not started");
+    }
 }
 
 /// A compressed request's source: borrowed from memory, or read from the

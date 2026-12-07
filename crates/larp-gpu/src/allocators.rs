@@ -27,10 +27,14 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// unless `LARP_COMPUTE_QUEUE=compute`, `crate::queues::compute_type`),
+/// for the copy queue's, and for compute lists (the title's compute lists'
+/// host lists under `LARP_COMPUTE_QUEUE=compute`).
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] =
+    [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_COMPUTE];
 
 /// One allocator and what it is used for.
 struct Pooled {
@@ -102,7 +106,7 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -120,7 +124,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; 3],
 }
 
 impl Taken {
@@ -145,7 +149,7 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -211,10 +215,11 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+            crate::made::at(match kind { COPY => "copy command allocator", COMPUTE => "compute command allocator", _ => "command allocator" }, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
+            MADE.fetch_add(1, Relaxed);
             Arc::new(Pooled { allocator, kind, state: Mutex::default() })
         }
     };
@@ -256,6 +261,33 @@ const ALIVE: usize = 4;
 /// host lists a submission did not send as they held nothing
 /// ([`skipped`]); and allocators alive.
 static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Allocators made since the start (`crate::ramkeep`: makes after a trim).
+static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// For `crate::ramacct` and `crate::ramkeep`: allocators alive, of them
+/// reset and free, and made since the start (the free list's lock, for its
+/// lengths).
+pub(crate) fn ram_figures() -> [u64; 3] {
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    [COUNTS[ALIVE].load(Relaxed), free as u64, MADE.load(Relaxed)]
+}
+
+/// `LARP_RAM_TRIM=1` (`crate::ramkeep`): of the reset and free allocators,
+/// all but the last `keep` of each kind are released (taken out under the
+/// free list's lock, released outside it; no list is on them and the card
+/// runs none recorded from them). Returns how many were released.
+pub(crate) fn ram_trim_free(keep: usize) -> u64 {
+    let gone: Vec<Arc<Pooled>> = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        free.iter_mut().flat_map(|v| {
+            let cut = v.len().saturating_sub(keep);
+            v.drain(..cut).collect::<Vec<_>>()
+        }).collect()
+    };
+    let n = gone.len() as u64;
+    drop(gone);
+    n
+}
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).

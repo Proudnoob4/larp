@@ -59,7 +59,36 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    #[allow(clippy::too_many_arguments)]
+    fn larp_d3d12ma_texture_timed(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        state: i32,
+        grow: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+        timed: *mut u64,
+    ) -> HRESULT;
 }
+
+/// `LARP_TEX_MAKE` (report, recycle, ahead): the makes of host textures
+/// measured, dropped ones parked by shape, makes moved off frame threads.
+pub(crate) mod make;
+
+/// `LARP_TEX_SPARES=report|1`: empty heaps kept as spares (a bound, given
+/// back while the card is over its target).
+mod spares;
+
+/// Host textures the allocator or the host refused (`texture` gave none),
+/// since the start: a must-be-zero of `LARP_CARD_RESERVE_MB`.
+pub(crate) static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Textures placed in a heap made past the target (no room in the heaps
+/// there were), since the start (`crate::cardmem`'s own count is swapped
+/// by its debug line).
+pub(crate) static PAST_TARGET_ALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
@@ -91,6 +120,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    // `LARP_TEX_SPARES`: the patch's switch, before the first allocation.
+                    spares::made();
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
@@ -118,25 +149,52 @@ pub(crate) fn texture(
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
     let allocator = allocator(host)?;
+    // `LARP_TEX_SPARES`: the card's pressure, once a frame (off: nothing).
+    if spares::mode() != 0 {
+        spares::frame(allocator.0);
+    }
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    // `LARP_TEX_MAKE`: the make timed in its parts (`make::placed`).
+    let timing = make::report_on().then(std::time::Instant::now);
     let grow = crate::cardmem::may_grow(BLOCK);
+    let mut timed = [0u64; 5];
     // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
+    // description the caller holds; the out pointers are ours (`timed`
+    // holds the five values the timed call adds to).
     let made = unsafe {
-        larp_d3d12ma_texture(
-            allocator.0,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            grow.into(),
-            &mut texture,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
+        if timing.is_some() {
+            larp_d3d12ma_texture_timed(
+                allocator.0,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow.into(),
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+                timed.as_mut_ptr(),
+            )
+        } else {
+            larp_d3d12ma_texture(
+                allocator.0,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow.into(),
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        }
     };
+    if let Some(from) = timing {
+        make::placed(from, timed, bytes, how, made.is_ok() && !texture.is_null());
+    }
     if made.is_err() || texture.is_null() {
+        REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(
@@ -148,7 +206,10 @@ pub(crate) fn texture(
         return None;
     }
     match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+        1 => {
+            crate::cardmem::add(crate::cardmem::PAST_TARGET, 1);
+            PAST_TARGET_ALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
         _ => {}
     }

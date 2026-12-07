@@ -60,7 +60,9 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    /// Its bytes; `LARP_MEM` may let them go and read them back
+    /// (`crate::memman`): read through [`Spillable::get`].
+    container: crate::memman::Spillable,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -105,12 +107,41 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: crate::memman::Spillable::keyed(bytes.to_vec(), *full.as_bytes()),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
         })
         .clone()
+}
+
+/// For `crate::memman`: every shader container kept, without waiting for the
+/// table (`None`: it is held now).
+pub(crate) fn mem_shaders() -> Option<Vec<Arc<Shader>>> {
+    let g = match SHADERS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(g.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default())
+}
+
+impl Shader {
+    /// For `crate::memman`: the bytes it may let go: the container once its
+    /// translation is made (it is read after that only by a quad mask
+    /// variant's first make and by names in lines), the program's and the
+    /// quad mask variant's host code once made.
+    pub(crate) fn mem_parts(&self) -> [Option<(crate::memman::Kind, &crate::memman::Slot)>; 3] {
+        use crate::memman::Kind;
+        fn code(cell: &OnceLock<Option<Translated>>) -> Option<(Kind, &crate::memman::Slot)> {
+            cell.get().and_then(Option::as_ref).and_then(|t| t.code.slot()).map(|s| (Kind::Dxil, s))
+        }
+        [
+            self.translated.get().and_then(|_| self.container.slot()).map(|s| (Kind::Container, s)),
+            code(&self.translated),
+            code(&self.quad),
+        ]
+    }
 }
 
 /// A translated shader and the console resources its code reads.
@@ -131,6 +162,30 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// With `LARP_MEM` on, `host.dxil` moved here once the translation is
+    /// final ([`Translated::seal`]), so the manager may let it go; read
+    /// through [`Translated::dxil`].
+    pub(crate) code: crate::memman::Spillable,
+}
+
+impl Translated {
+    /// The host code (DXIL): borrowed from `host.dxil`, or with `LARP_MEM`
+    /// on from [`Translated::code`] (read back if it was let go).
+    pub(crate) fn dxil(&self) -> crate::memman::Code<'_> {
+        if self.code.is_empty() {
+            crate::memman::Code::Borrowed(&self.host.dxil)
+        } else {
+            self.code.get(crate::memman::Kind::Dxil)
+        }
+    }
+
+    /// The translation is final (replacement applied, saved, counted): with
+    /// `LARP_MEM` on, its host code moved where the manager may let it go.
+    fn seal(&mut self) {
+        if crate::memman::tracks() && !self.host.dxil.is_empty() {
+            self.code = crate::memman::Spillable::new(std::mem::take(&mut self.host.dxil));
+        }
+    }
 }
 
 impl Shader {
@@ -141,13 +196,13 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container.get(crate::memman::Kind::Container), false);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                    && let Some(t) = untranslated(&self.container.get(crate::memman::Kind::Container), &self.hash, self.stage)
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -164,7 +219,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*self.container.get(crate::memman::Kind::Container));
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -228,7 +283,7 @@ impl Shader {
                 }
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() && self.stage == "pixel" {
-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
+                    let kills = larp_shader::emit::live_quad_kills(&self.container.get(crate::memman::Kind::Container));
                     if kills > 0 {
                         use std::sync::atomic::Ordering::Relaxed;
                         LIVE_QUADS[0].fetch_add(1, Relaxed);
@@ -239,12 +294,15 @@ impl Shader {
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() {
                     use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                    for (k, n) in larp_shader::emit::lane_reads(&self.container.get(crate::memman::Kind::Container)).into_iter().enumerate() {
                         if n > 0 {
                             LANE_READS[2 * k].fetch_add(1, Relaxed);
                             LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
                         }
                     }
+                }
+                if let Ok(t) = &mut done {
+                    t.seal();
                 }
                 done.ok()
             },
@@ -273,11 +331,12 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let container = self.container.get(crate::memman::Kind::Container);
+                let done = translate(&container, true);
                 drop(zone);
                 match done {
-                    Ok(t) => {
-                        let first = depth_first(&self.container);
+                    Ok(mut t) => {
+                        let first = depth_first(&container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -287,6 +346,7 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
+                        t.seal();
                         Some(t)
                     }
                     Err(e) => {
@@ -352,7 +412,7 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.dxil()) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -360,7 +420,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         }
     };
     let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
+    let mut made = Translated {
         host,
         used: Vec::new(),
         stores: false,
@@ -368,12 +428,15 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
-    }));
+        code: crate::memman::Spillable::empty(),
+    };
+    made.seal();
+    let _ = translated.set(Some(made));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
+        container: crate::memman::Spillable::empty(),
         translated,
         quad: OnceLock::new(),
     }))
@@ -431,7 +494,16 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        code: crate::memman::Spillable::empty(),
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -446,7 +518,8 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let container = shader.container.get(crate::memman::Kind::Container);
+    let Ok(c) = Container::parse(&container) else {
         return false;
     };
     c.part(FourCC::DXIL)

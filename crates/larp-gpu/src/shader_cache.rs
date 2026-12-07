@@ -85,6 +85,11 @@ fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
+        // `LARP_F16_NATIVE` only when it changes the DXIL (`1`): unset and `report` emit
+        // the same translations, so they share a key (it is not in `SWITCHES`).
+        if larp_shader::emit::f16_native_live() {
+            hash.update(b"LARP_F16_NATIVE=1\0");
+        }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
@@ -111,6 +116,9 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    interp_report_start();
+    vignette_report_start();
+    f16_report_start();
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -124,6 +132,144 @@ fn translation(
         ),
         None => translate(container),
     }
+}
+
+/// `LARP_INTERP_HIGH_HALF` (`report` or `1`): the translation tally
+/// (`larp_shader::emit::interp_high_half_summary`) every 20 s while it
+/// changes, and at exit. Started at the first translation asked for, once;
+/// off: nothing (an unknown value said once).
+fn interp_report_start() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (mode, unknown) = larp_shader::emit::interp_high_half_setting();
+    if let Some(v) = unknown {
+        tracing::warn!(value = v, "LARP_INTERP_HIGH_HALF: not report, 1 or 0; off");
+    }
+    if mode == larp_shader::emit::InterpHigh::Off {
+        return;
+    }
+    tracing::info!(
+        "interp high half (LARP_INTERP_HIGH_HALF={}): f16 pixel interpolations counted at translation{}; a line every \
+         20 s while it changes, and at exit",
+        mode.name(),
+        if mode == larp_shader::emit::InterpHigh::Live { " and written into the half op_sel[3] names" } else { "" }
+    );
+    crate::stall::on_exit(|| interp_report_line(true));
+    let spawned = std::thread::Builder::new().name("larp-interp-report".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            interp_report_line(false);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "interp high half: the report thread was not started (line at exit only)");
+    }
+}
+
+/// The interp tally's line: when it changed since the last, or at exit.
+fn interp_report_line(exit: bool) {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let Some(line) = larp_shader::emit::interp_high_half_summary() else { return };
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if exit {
+        tracing::info!("{line} (at exit)");
+    } else if last.as_ref() != Some(&line) {
+        tracing::info!("{line}");
+    }
+    *last = Some(line);
+}
+
+/// `LARP_F16_NATIVE` (`report` or `1`): the narrowing tally
+/// (`larp_shader::emit::f16_native_summary`) every 20 s while it changes,
+/// and at exit. Started at the first translation asked for, once; off:
+/// nothing (an unknown value said once). Counts only programs translated
+/// in this process: with `report` the cache key is the one of the switch
+/// unset, so a warm cache translates (and counts) nothing; the full count
+/// is `larp translate` over the pipeline cache's shaders.
+fn f16_report_start() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (mode, unknown) = larp_shader::emit::f16_native_setting();
+    if let Some(v) = unknown {
+        tracing::warn!(value = v, "LARP_F16_NATIVE: not report, 1 or 0; off");
+    }
+    if mode == larp_shader::emit::F16Native::Off {
+        return;
+    }
+    tracing::info!(
+        "f16 narrowing (LARP_F16_NATIVE={}): 16-bit float narrowings counted at translation{}; a line every 20 s while it changes, and at exit (programs served from the shader cache are not counted)",
+        mode.name(),
+        if mode == larp_shader::emit::F16Native::Live { ", emitted in the short exact form" } else { ", output unchanged" }
+    );
+    crate::stall::on_exit(|| f16_report_line(true));
+    let spawned = std::thread::Builder::new().name("larp-f16-report".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            f16_report_line(false);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "f16 narrowing: the report thread was not started (line at exit only)");
+    }
+}
+
+/// The f16 tally's line: when it changed since the last, or at exit.
+fn f16_report_line(exit: bool) {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let Some(line) = larp_shader::emit::f16_native_summary() else { return };
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if exit {
+        tracing::info!("{line} (at exit)");
+    } else if last.as_ref() != Some(&line) {
+        tracing::info!("{line}");
+    }
+    *last = Some(line);
+}
+
+/// `LARP_NO_VIGNETTE=1`: which listed composite programs were matched and
+/// patched this run, and how many listed ones were never seen
+/// (`larp_shader::emit::no_vignette_summary`): a line when that changes
+/// (checked every 20 s) and at exit. Started at the first translation asked
+/// for, once; off: nothing.
+fn vignette_report_start() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if !larp_shader::emit::no_vignette() {
+        return;
+    }
+    tracing::info!(
+        "no vignette (LARP_NO_VIGNETTE=1): the composite pass's edge darkening is left out of 12 listed programs; \
+         a line when the matched set changes, and at exit"
+    );
+    crate::stall::on_exit(|| vignette_report_line(true));
+    let spawned = std::thread::Builder::new().name("larp-vignette-report".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            vignette_report_line(false);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "no vignette: the report thread was not started (line at exit only)");
+    }
+}
+
+/// The vignette line: when it changed since the last, or at exit.
+fn vignette_report_line(exit: bool) {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let Some(line) = larp_shader::emit::no_vignette_summary() else { return };
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if exit {
+        tracing::info!("{line} (at exit)");
+    } else if last.as_ref() != Some(&line) {
+        tracing::info!("{line}");
+    }
+    *last = Some(line);
 }
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,

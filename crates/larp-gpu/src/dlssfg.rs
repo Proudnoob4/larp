@@ -317,6 +317,12 @@ pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
 }
 
+/// DLSS frame generation runs or is asked for (it needs Reflex on:
+/// `crate::reflex`'s guard).
+pub(crate) fn dlss_needs_reflex() -> bool {
+    running() == Some(Generator::Dlss) || matches!(wanted(), (Generator::Dlss, n) if n > 0)
+}
+
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
@@ -472,6 +478,20 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 /// The inputs of the dispatch last submitted, until a present takes them.
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
+/// The render size and the motion vectors' size of the last upscaler
+/// dispatch seen with frame generation on (width in the high half; 0:
+/// none yet): for the present's size report (`LARP_PRESENT_SIZE`).
+static LAST_RENDER: AtomicU64 = AtomicU64::new(0);
+static LAST_VECTORS: AtomicU64 = AtomicU64::new(0);
+
+/// The last render size and motion vectors' size given to frame
+/// generation, if any frame was ([`LAST_RENDER`]).
+pub(crate) fn last_render() -> Option<([u32; 2], [u32; 2])> {
+    let unpack = |v: u64| [(v >> 32) as u32, v as u32];
+    let (render, vectors) = (LAST_RENDER.load(Relaxed), LAST_VECTORS.load(Relaxed));
+    (render != 0).then(|| (unpack(render), unpack(vectors)))
+}
+
 // Since the last report.
 /// By generator ([`Generator::index`]).
 static GENERATED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -567,6 +587,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
+    crate::cardzones::own_all(list, "layer: frame generation input copies"); // `LARP_CARD_TIMES=all`
     // SAFETY: an open host list; the title's two textures in the layouts
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their
@@ -599,6 +620,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
+    let pack = |s: [u32; 2]| u64::from(s[0]) << 32 | u64::from(s[1]);
+    LAST_RENDER.store(pack(inputs.render), Relaxed);
+    LAST_VECTORS.store(pack(inputs.vectors_size), Relaxed);
     let key = title_list as usize;
     let mut pending = held(&PENDING);
     // A list recorded again without having been submitted, and lists the
@@ -915,12 +939,16 @@ impl Presenting {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
+        // `LARP_PRESENT_QUEUE=1`: the graphics queue behind the last present
+        // before a list of ours writes a buffer of the swap chain.
+        crate::host::presentq::behind(host);
         // SAFETY: our swap chain.
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
         let Ok(back) = back else { return };
+        crate::host::presentq::back_buffer_written(host);
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
@@ -957,21 +985,25 @@ impl Presenting {
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
+                crate::host::presentq::handed(state);
             }
         });
+        crate::host::presentq::back_buffer_sent(host);
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.present(host);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, host: &Host) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        crate::host::presentq::before_present(host);
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        crate::host::presentq::after_present(host);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1634,6 +1666,8 @@ fn streamline_frame(
     if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
         // The panel's shown rate (F9) counts the frames Streamline added to the last present.
         crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
+        // `LARP_PRESENT_QUEUE`: presents with DLSS-G not fine, counted.
+        crate::host::presentq::fg_status(status);
         // What the menu offers and a count asked for is held to.
         DLSS_MOST.store(most, Relaxed);
         static STATUS: AtomicU32 = AtomicU32::new(0);

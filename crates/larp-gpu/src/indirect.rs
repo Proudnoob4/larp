@@ -285,7 +285,139 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+    match guarded_source() {
+        Some(source) => make_from(device, &source),
+        None => make_from(device, SOURCE),
+    }
+}
+
+/// `LARP_INDIRECT_GUARD`: unset or `0`, off (the clamp's source exactly as
+/// before); `report`, records from slots the title has not filled (all
+/// ones) are counted but run as before; `1`, they are counted and run
+/// empty. Ported from the newer public source tree (GPL-3.0-or-later), its
+/// `indirect.rs` (`MOST_DRAW`, the mesh test): a draw record of 2^23 or
+/// more vertices or indices an instance, or a mesh record over 65,535
+/// groups, is no record of the title's. Ours otherwise runs them clamped
+/// (2^24 vertices; 65,535 mesh groups that read through the garbage beside
+/// them).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Guard {
+    Off,
+    Report,
+    Live,
+}
+
+/// The mode of [`Guard`], read once; an unknown value is said once (off).
+pub(crate) fn guard_mode() -> Guard {
+    static MODE: std::sync::OnceLock<Guard> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let Some(v) = std::env::var_os("LARP_INDIRECT_GUARD") else { return Guard::Off };
+        let mode = match v.to_str() {
+            Some("report") => Guard::Report,
+            Some("1") => Guard::Live,
+            Some("0") | Some("") => Guard::Off,
+            _ => {
+                tracing::warn!(value = ?v, "LARP_INDIRECT_GUARD: not report, 1 or 0; off");
+                Guard::Off
+            }
+        };
+        if mode != Guard::Off {
+            tracing::info!(
+                "indirect guard (LARP_INDIRECT_GUARD={}): draw records of 2^23 or more vertices an instance and mesh records \
+                 over 65,535 groups (unfilled slots) {}; a line each second that saw one",
+                if mode == Guard::Live { "1" } else { "report" },
+                if mode == Guard::Live { "run empty" } else { "are counted, and run as before" },
+            );
+        }
+        mode
+    })
+}
+
+/// Records the guard found since the last frame line (from the lists'
+/// budget words 3 and 4, a run late, read where words 5 and 6 are): draw
+/// records, mesh records. Zero with the guard off.
+pub(crate) static GUARD_SEEN: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`GUARD_SEEN`] since the start, for the line.
+static GUARD_TOTAL: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The frame line's guard part (every second): taken and said when the
+/// second saw a record, with the guard on.
+pub(crate) fn guard_line(frames: f64) {
+    use std::sync::atomic::Ordering;
+    let mode = guard_mode();
+    if mode == Guard::Off {
+        return;
+    }
+    let seen = GUARD_SEEN.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if seen == [0, 0] {
+        return;
+    }
+    let total = [0, 1].map(|i| GUARD_TOTAL[i].fetch_add(seen[i], Ordering::Relaxed) + seen[i]);
+    tracing::info!(
+        "indirect guard (LARP_INDIRECT_GUARD={}): unfilled records {} per frame: draws {:.1}, mesh {:.1} (since start: \
+         draws {}, mesh {})",
+        if mode == Guard::Live { "1" } else { "report" },
+        if mode == Guard::Live { "run empty" } else { "that would be rejected" },
+        seen[0] as f64 / frames.max(1.0),
+        seen[1] as f64 / frames.max(1.0),
+        total[0],
+        total[1],
+    );
+}
+
+/// The clamp's source with the guard (budget word 3 counts draw records,
+/// word 4 mesh records; live, they run empty), or None with it off: then
+/// [`SOURCE`] as it is.
+fn guarded_source() -> Option<String> {
+    let mode = guard_mode();
+    if mode == Guard::Off {
+        return None;
+    }
+    let live = if mode == Guard::Live { "true" } else { "false" };
+    let draw_at = "        uint count = min(want.x, 1u << 24);\n";
+    let draw_with = "        // LARP_INDIRECT_GUARD: a record of MOST_DRAW vertices or indices an\n\
+        \x20       // instance, or more, is a slot the title has not filled.\n\
+        \x20       if (want.x >= MOST_DRAW) {\n\
+        \x20           uint guard_was;\n\
+        \x20           InterlockedAdd(budget[3], 1u, guard_was);\n\
+        \x20           if (GUARD_LIVE) {\n\
+        \x20               want = uint2(0, 0);\n\
+        \x20           }\n\
+        \x20       }\n\
+        \x20       uint count = min(want.x, 1u << 24);\n";
+    let mesh_at = "        asked = g.x;\n        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n";
+    let mesh_with = "        // LARP_INDIRECT_GUARD: over the most a dispatch runs is a slot the\n\
+        \x20       // title has not filled (all ones): live, empty and not counted as asked.\n\
+        \x20       if (g.x > 65535u) {\n\
+        \x20           uint guard_was;\n\
+        \x20           InterlockedAdd(budget[4], 1u, guard_was);\n\
+        \x20           if (GUARD_LIVE) {\n\
+        \x20               g = uint3(0, 0, 0);\n\
+        \x20           }\n\
+        \x20       }\n\
+        \x20       asked = g.x;\n\
+        \x20       g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n";
+    let consts_at = "static const uint GROUPS = 1u << 20;\n";
+    let consts_with = format!(
+        "static const uint GROUPS = 1u << 20;\nstatic const uint MOST_DRAW = 1u << 23;\nstatic const bool GUARD_LIVE = {live};\n"
+    );
+    // Line ends as the source file has them (a checkout may give CRLF).
+    let crlf = SOURCE.contains("\r\n");
+    let fix = |s: &str| if crlf { s.replace('\n', "\r\n") } else { s.to_owned() };
+    let (draw_at, mesh_at, consts_at) = (fix(draw_at), fix(mesh_at), fix(consts_at));
+    if [&draw_at, &mesh_at, &consts_at].iter().any(|at| SOURCE.matches(at.as_str()).count() != 1) {
+        tracing::warn!("indirect guard: the clamp's source did not have the places it goes; guard off");
+        return None;
+    }
+    Some(
+        SOURCE
+            .replace(&consts_at, &fix(&consts_with))
+            .replace(&draw_at, &fix(draw_with))
+            .replace(&mesh_at, &fix(mesh_with)),
+    )
 }
 
 /// The clamp compiled from `source`.

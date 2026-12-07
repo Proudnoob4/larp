@@ -319,7 +319,23 @@ pub struct Range {
     /// What names its content but the first level ([`Name`]); none where
     /// the front end found no file record for the texinfo.
     pub content: Option<Content>,
+    /// The title's mip slot of the texinfo, for the kept store's order
+    /// (`LARP_KEPT_ORDER`, [`keptorder`]); none for a loaded texture.
+    pub slot: Option<TitleSlot>,
 }
+
+/// A texinfo's mip slot in the title's array (`g_tex_mip_slots`): its index
+/// (the u16 at texinfo+6) and the class's level entries (a level count `k`
+/// starts at entry `entries - k`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleSlot {
+    pub index: u16,
+    pub entries: u32,
+}
+
+mod keptorder;
+pub mod rowskeep;
+pub use keptorder::order_signals;
 
 /// A mip texture's content but its first level: the hash of its mip file's
 /// path (the file record's +36) and the texinfo's index in that file.
@@ -577,6 +593,10 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
+    // `LARP_TEX_MAKE=ahead`: its texture made by the worker from now (off: nothing).
+    if !found && let Some(h) = &hosted {
+        crate::texheap::make::ahead(h);
+    }
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -714,6 +734,8 @@ pub fn wants_reads(handle: u64) -> bool {
 pub fn not_read(len: u64) {
     add(READS_SAVED, 1);
     add(READ_BYTES_SAVED, len);
+    cap_add(C_READS_SAVED, 1);
+    cap_add(C_READ_BYTES_SAVED, len);
 }
 
 /// The destination of one read of the handle's open change: real memory of
@@ -1502,7 +1524,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
-        Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
+        Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone(), r.range.slot).then_some(name),
         _ => None,
     };
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
@@ -1576,6 +1598,8 @@ struct Stored {
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
+    /// The title's mip slot of the range that made it (`LARP_KEPT_ORDER`).
+    slot: Option<TitleSlot>,
 }
 
 /// Every complete mip texture on the card by its name (module comment,
@@ -1601,6 +1625,9 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            cap_add(C_NOT_FOUND, 1);
+            crate::texheap::make::kept_miss();
+            keptorder::asked(name, false, 0);
             return None;
         };
         if s.key != *key {
@@ -1609,18 +1636,28 @@ impl Store {
                 format!("{name:?} (texinfo {texinfo:#x}) asked for with description {key:x?}; the store's is of {other:x?}")
             });
             add(NOT_FOUND, 1);
+            cap_add(C_NOT_FOUND, 1);
+            crate::texheap::make::kept_miss();
+            keptorder::asked(name, false, 0);
             return None;
         }
         if s.hosted.unmade() {
             add(NOT_FOUND, 1);
+            cap_add(C_NOT_FOUND, 1);
+            crate::texheap::make::kept_miss();
+            keptorder::asked(name, false, 0);
             return None;
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
+            cap_add(C_FROM_KEPT, 1);
+            cap_add(C_FROM_KEPT_BYTES, s.bytes);
+            keptorder::asked(name, true, s.bytes);
         } else {
             add(FROM_SHOWN, 1);
+            cap_add(C_FROM_SHOWN, 1);
         }
         s.users += 1;
         Some((s.hosted.clone(), s.hashes.clone()))
@@ -1631,7 +1668,14 @@ impl Store {
     /// handle its user, unless a texture of the name has users already (it
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
-    fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
+    fn enter(
+        &mut self,
+        name: Name,
+        key: [u32; 14],
+        hosted: &Arc<Hosted>,
+        hashes: Option<Arc<Hashes>>,
+        slot: Option<TitleSlot>,
+    ) -> bool {
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
@@ -1640,8 +1684,10 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
+            cap_add(C_SUPERSEDED, 1);
+            keptorder::gone(name);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes, slot });
         true
     }
 
@@ -1663,6 +1709,23 @@ impl Store {
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
+        keptorder::kept(name, bytes, s.slot, self.kept_bytes);
+        if let Some(cap) = kept_cap() {
+            CAP[C_ENTERED].fetch_add(1, Relaxed);
+            CAP[C_ENTERED_BYTES].fetch_add(bytes, Relaxed);
+            // `LARP_KEPT_CAP_MB=<n>`: least recently kept first while over the
+            // cap (with `LARP_KEPT_ORDER=1`, in the title's order).
+            if let KeptCap::Cap(limit) = cap
+                && self.kept_bytes > limit
+            {
+                let frame = crate::frame::current();
+                let (dropped, n) = self.drop_for(self.kept_bytes - limit, frame);
+                CAP[C_DROPPED_CAP].fetch_add(n, Relaxed);
+                CAP[C_DROPPED_CAP_BYTES].fetch_add(dropped, Relaxed);
+            }
+            CAP_PEAK_BYTES.fetch_max(self.kept_bytes, Relaxed);
+            CAP_PEAK_COUNT.fetch_max(self.kept.len() as u64, Relaxed);
+        }
         self.trim();
     }
 
@@ -1683,7 +1746,10 @@ impl Store {
         self.looked = frame;
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
-            while self.drop_oldest(frame).is_some() {}
+            while let Some(bytes) = self.drop_oldest(frame) {
+                cap_add(C_DROPPED_BUDGET, 1);
+                cap_add(C_DROPPED_BUDGET_BYTES, bytes);
+            }
             return;
         };
         let finished = crate::host::finished();
@@ -1695,16 +1761,66 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        // `LARP_TEX_MAKE=recycle`: parked textures go before kept ones (a
+        // kept one saves a read and an upload, a parked one a make).
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = crate::texheap::make::evict_for_budget() else { break };
             free += bytes;
         }
+        if free < asked {
+            let (bytes, n) = self.drop_for(asked - free, frame);
+            cap_add(C_DROPPED_BUDGET, n);
+            cap_add(C_DROPPED_BUDGET_BYTES, bytes);
+        }
+    }
+
+    /// Drops kept textures until `need` bytes went or nothing is kept: in
+    /// the title's order with `LARP_KEPT_ORDER=1` and its signals
+    /// ([`keptorder`]), else (and past the order's scan) least recently
+    /// kept first. The bytes and textures dropped.
+    fn drop_for(&mut self, need: u64, frame: u64) -> (u64, u64) {
+        let from = keptorder::begin();
+        let (mut freed, mut n, mut ordered, mut fell_back, mut requested) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        if let Some(base) = keptorder::use_base() {
+            let by_name = &self.by_name;
+            let order = keptorder::victims(
+                base,
+                self.kept.iter().filter_map(|(&since, name)| by_name.get(name).map(|s| (since, s.bytes, s.slot, name.first))),
+                need,
+            );
+            for (tier, since) in order {
+                if freed >= need {
+                    break;
+                }
+                let Some(bytes) = self.drop_at(since, frame, Some(tier)) else { continue };
+                freed += bytes;
+                n += 1;
+                ordered += 1;
+                requested += u64::from(tier == keptorder::REQUESTED);
+            }
+        }
+        while freed < need {
+            let Some(bytes) = self.drop_oldest(frame) else { break };
+            freed += bytes;
+            n += 1;
+            fell_back += u64::from(ordered > 0);
+        }
+        keptorder::decided(from, n, ordered, fell_back, requested, self.kept_bytes);
+        (freed, n)
     }
 
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let (&since, _) = self.kept.first_key_value()?;
+        self.drop_at(since, frame, None)
+    }
+
+    /// The kept texture kept at `since` leaves the store (counted): its
+    /// bytes, none with no such texture. `tier`: the one the title's order
+    /// gave it, for the report.
+    fn drop_at(&mut self, since: u64, frame: u64, tier: Option<u8>) -> Option<u64> {
+        let name = self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -1712,6 +1828,7 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        keptorder::dropped(name, s.bytes, s.slot, tier);
         Some(s.bytes)
     }
 }
@@ -1722,10 +1839,187 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// [`kept_bytes`] if the handles' lock is free now (a line at exit):
+/// `None` if it is held.
+pub(crate) fn kept_bytes_now() -> Option<u64> {
+    let g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(g.as_ref().map_or(0, |m| m.store.kept_bytes))
+}
+
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
+    // `LARP_KEPT_ORDER`: the title's starved and pressure bytes, once a frame.
+    keptorder::frame_sample(crate::frame::current());
     with_mips(|m| m.store.trim());
+}
+
+// ---------------------------------------------------------------------------
+// `LARP_KEPT_CAP_MB`: the kept textures measured, and capped.
+//
+// Unset (or `0`, `off`): nothing here runs, the store is today's. `report`:
+// an INFO line every 20 s and at exit, in every build, with the kept
+// textures now and at their peak, what entered and left the kept side per
+// minute (dropped for the budget, [`Store::trim`], and for the cap,
+// counted apart), what the keeping answered (changes answered from a kept
+// texture, from a shown one, not found; reads not made), and the card's
+// figures and the host textures' heaps. `<n>` (MB): the same, and while the
+// kept bytes are over n MB the least recently kept textures are dropped by
+// the same path as the budget's ([`Store::drop_oldest`]), as each texture is
+// kept. A dropped texture's piece goes back to its heap (`crate::texheap`):
+// the card's memory in use falls only when a heap empties.
+
+/// The mode of `LARP_KEPT_CAP_MB` (none: off).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeptCap {
+    Report,
+    /// The cap, in bytes.
+    Cap(u64),
+}
+
+/// The switch, read once; with it set the report starts then.
+fn kept_cap() -> Option<KeptCap> {
+    static SET: std::sync::OnceLock<Option<KeptCap>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = std::env::var_os("LARP_KEPT_CAP_MB")?;
+        let v = v.to_string_lossy().trim().to_ascii_lowercase();
+        let mode = match v.as_str() {
+            "" | "0" | "off" => return None,
+            "report" => KeptCap::Report,
+            n => match n.parse::<u64>() {
+                Ok(mb) if mb > 0 && mb < 1 << 20 => KeptCap::Cap(mb << 20),
+                _ => {
+                    tracing::warn!(value = %v, "LARP_KEPT_CAP_MB: not report, a number of MB or 0; off");
+                    return None;
+                }
+            },
+        };
+        let what = match mode {
+            KeptCap::Report => "report only".to_owned(),
+            KeptCap::Cap(b) => format!("kept textures capped at {} MB (least recently kept dropped first)", b >> 20),
+        };
+        let _ = CAP_START.set(std::time::Instant::now());
+        tracing::info!("kept mip textures (LARP_KEPT_CAP_MB={v}): {what}; a line every 20 s and at exit");
+        crate::stall::on_exit(|| cap_line(true));
+        let spawned = std::thread::Builder::new().name("larp-kept-report".into()).spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                cap_line(false);
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "kept mip textures: the report thread was not started (line at exit only)");
+        }
+        Some(mode)
+    })
+}
+
+const C_FROM_KEPT: usize = 0;
+const C_FROM_KEPT_BYTES: usize = 1;
+const C_FROM_SHOWN: usize = 2;
+const C_NOT_FOUND: usize = 3;
+const C_READS_SAVED: usize = 4;
+const C_READ_BYTES_SAVED: usize = 5;
+const C_ENTERED: usize = 6;
+const C_ENTERED_BYTES: usize = 7;
+const C_DROPPED_BUDGET: usize = 8;
+const C_DROPPED_BUDGET_BYTES: usize = 9;
+const C_DROPPED_CAP: usize = 10;
+const C_DROPPED_CAP_BYTES: usize = 11;
+const C_SUPERSEDED: usize = 12;
+const C_COUNTS: usize = 13;
+
+/// The report's counts since the start (every build; only with the switch set).
+static CAP: [AtomicU64; C_COUNTS] = [const { AtomicU64::new(0) }; C_COUNTS];
+static CAP_PEAK_BYTES: AtomicU64 = AtomicU64::new(0);
+static CAP_PEAK_COUNT: AtomicU64 = AtomicU64::new(0);
+/// When the switch was read (the report's start).
+static CAP_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+#[inline]
+fn cap_add(i: usize, n: u64) {
+    if kept_cap().is_some() {
+        CAP[i].fetch_add(n, Relaxed);
+    }
+}
+
+/// The report's line: the window since the last line per minute, and the
+/// totals at exit. At exit the store is read only if its lock is free.
+fn cap_line(exit: bool) {
+    static LAST: Mutex<Option<([u64; C_COUNTS], std::time::Instant)>> = Mutex::new(None);
+    let Some(mode) = kept_cap() else { return };
+    let now = std::time::Instant::now();
+    let start = *CAP_START.get_or_init(|| now);
+    let counts: [u64; C_COUNTS] = std::array::from_fn(|i| CAP[i].load(Relaxed));
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (base, since) = if exit { ([0; C_COUNTS], start) } else { last.unwrap_or(([0; C_COUNTS], start)) };
+    *last = Some((counts, now));
+    drop(last);
+    let w: [u64; C_COUNTS] = std::array::from_fn(|i| counts[i].saturating_sub(base[i]));
+    let minutes = now.duration_since(since).as_secs_f64().max(1.0) / 60.0;
+    let per = |i: usize| w[i] as f64 / minutes;
+    let mb = |i: usize| w[i] as f64 / minutes / 1048576.0;
+    let store = |m: &mut Mips| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len());
+    let now_kept = if exit {
+        match MIPS.try_lock() {
+            Ok(mut g) => g.as_mut().map(store),
+            Err(_) => None,
+        }
+    } else {
+        Some(with_mips(store))
+    };
+    let kept = now_kept.map_or("not read (store busy)".to_owned(), |(n, bytes, stored)| {
+        format!("{n} textures, {} MB ({} shown)", bytes >> 20, stored - n)
+    });
+    let answered = w[C_FROM_KEPT] + w[C_FROM_SHOWN] + w[C_NOT_FOUND];
+    let pct = |a: u64| if answered == 0 { 0.0 } else { 100.0 * a as f64 / answered as f64 };
+    let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {
+        format!(
+            "used {} MB, budget {} MB, target {} MB, reserve {} MB",
+            f.used >> 20,
+            f.budget >> 20,
+            f.target() >> 20,
+            f.reserve() >> 20
+        )
+    });
+    let heaps = crate::texheap::bytes().map_or("none yet".to_owned(), |[heaps, taken]| {
+        format!("{} MB, {} MB free", heaps >> 20, heaps.saturating_sub(taken) >> 20)
+    });
+    let cap = match mode {
+        KeptCap::Report => "report".to_owned(),
+        KeptCap::Cap(b) => format!("{}", b >> 20),
+    };
+    tracing::info!(
+        "kept mip textures (LARP_KEPT_CAP_MB={cap}){}: now {kept}; peak {} textures, {} MB; per minute{}: kept entered \
+         {:.1} ({:.1} MB), dropped for the budget {:.1} ({:.1} MB), dropped_for_cap {:.1} ({:.1} MB), kept ones \
+         replaced by a new texture of their name {:.1}; changes answered from a kept texture {:.1} ({:.1} MB, {:.1} %), \
+         from a shown one {:.1} ({:.1} %), not found {:.1} ({:.1} %); reads not made {:.1} ({:.1} MB); the card: \
+         {card}; the host textures' heaps: {heaps}",
+        if exit { " at exit" } else { "" },
+        CAP_PEAK_COUNT.load(Relaxed),
+        CAP_PEAK_BYTES.load(Relaxed) >> 20,
+        if exit { " since the start" } else { "" },
+        per(C_ENTERED),
+        mb(C_ENTERED_BYTES),
+        per(C_DROPPED_BUDGET),
+        mb(C_DROPPED_BUDGET_BYTES),
+        per(C_DROPPED_CAP),
+        mb(C_DROPPED_CAP_BYTES),
+        per(C_SUPERSEDED),
+        per(C_FROM_KEPT),
+        mb(C_FROM_KEPT_BYTES),
+        pct(w[C_FROM_KEPT]),
+        per(C_FROM_SHOWN),
+        pct(w[C_FROM_SHOWN]),
+        per(C_NOT_FOUND),
+        pct(w[C_NOT_FOUND]),
+        per(C_READS_SAVED),
+        mb(C_READ_BYTES_SAVED),
+    );
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -1804,6 +2098,11 @@ struct Loading {
     /// The layer's resource objects at the handle that live
     /// (`crate::resource` `at_handle`).
     objects: u32,
+    /// `LARP_ROWS_KEEP` ([`rowskeep`]): the first bytes of the placement as
+    /// the title placed them, for its CPU row reader; forgotten for good
+    /// when a resource object is made at the handle (`had_object`).
+    rows_kept: Option<Arc<[u8]>>,
+    had_object: bool,
     /// Its upload while the drain has not sent it ([`sent`]): where
     /// [`level_image`] reads its levels; and whether the drain has sent its
     /// upload and exchange (its texture is in its resting state from then).
@@ -1855,6 +2154,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         cpu_read: false,
         shifted: false,
         content: None,
+        slot: None,
     };
     let mut record = Record {
         range,
@@ -1868,7 +2168,15 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            rows_kept: None,
+            had_object: false,
+            unsent: None,
+            sent: false,
+        })),
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
@@ -1933,6 +2241,43 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
 /// Whether `handle` is a loaded handle that lives.
 pub fn is_loaded(handle: u64) -> bool {
     with_mips(|m| record(m, handle).is_ok_and(|r| r.loaded.is_some()))
+}
+
+/// `LARP_ROWS_KEEP` ([`rowskeep`]): keeps `bytes` (the first bytes of
+/// loaded handle `handle`'s placement, copied by the caller from the
+/// title's memory right after [`hand_out_loaded`], before any resource
+/// object can be asked for) for the title's CPU row reader. Nothing when the
+/// switch is off, the handle is not a live loaded one, or an object was made
+/// at it already. Port after the cnf-source-2026-12-06e drop (larp-dilih,
+/// GPL-3.0-or-later: its `row_prefix`); our own code.
+pub fn keep_rows(handle: u64, bytes: &[u8]) {
+    if rowskeep::mode() == rowskeep::OFF || bytes.is_empty() {
+        return;
+    }
+    let kept = with_mips(|m| {
+        let Ok(r) = record(m, handle) else { return false };
+        let Some(l) = r.loaded.as_mut() else { return false };
+        if l.had_object {
+            return false;
+        }
+        l.rows_kept = Some(Arc::from(bytes));
+        true
+    });
+    if kept {
+        rowskeep::count(rowskeep::Ev::Kept, 1);
+        rowskeep::count(rowskeep::Ev::KeptBytes, bytes.len() as u64);
+    }
+}
+
+/// The bytes [`keep_rows`] kept for loaded handle `handle`, and the
+/// placement's size; None when nothing is kept (switch off, not kept, or
+/// forgotten at an object).
+pub fn kept_rows(handle: u64) -> Option<(Arc<[u8]>, u64)> {
+    with_mips(|m| {
+        let r = record(m, handle).ok()?;
+        let bytes = r.loaded.as_ref()?.rows_kept.clone()?;
+        Some((bytes, r.range.size))
+    })
 }
 
 /// Whether the texture's memory field names loaded handle `handle`: true
@@ -2031,6 +2376,12 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         };
         if let Some(l) = r.loaded.as_mut() {
             l.objects += 1;
+            // `LARP_ROWS_KEEP`: an object may change the texels from here
+            // on, so the placement's first bytes are no longer the memory's.
+            l.had_object = true;
+            if l.rows_kept.take().is_some() {
+                rowskeep::count(rowskeep::Ev::DroppedObject, 1);
+            }
         }
         Ok(hosted)
     });
