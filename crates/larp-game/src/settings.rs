@@ -49,6 +49,21 @@ pub enum Target {
     TextureDetail,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept.
     ScreenEffect(ScreenEffect),
+    /// DLSS 5 Neural Rendering (`larp_gpu::dlssnr`) live knobs (larpcity/larp#579).
+    DlssNr,
+    DlssNrPreset,
+    DlssNrStyle,
+    DlssNrIntensity,
+    DlssNrLocalTone,
+    DlssNrLocalStructure,
+    DlssNrAutoMask,
+    DlssNrSkinStructure,
+    DlssNrMaskBlend,
+    DlssNrPasses,
+    DlssNrBlend,
+    DlssNrDepth,
+    DlssNrMvec,
+    DlssNrSplit,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -70,6 +85,20 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::ScreenEffect(_) => Some("on"),
+            Target::DlssNr => Some("off"),
+            Target::DlssNrPreset => Some("B (fast)"),
+            Target::DlssNrStyle => Some("standard"),
+            Target::DlssNrIntensity => Some("1.0"),
+            Target::DlssNrLocalTone => Some("0.5"),
+            Target::DlssNrLocalStructure => Some("0.8"),
+            Target::DlssNrAutoMask => Some("on"),
+            Target::DlssNrSkinStructure => Some("0.5"),
+            Target::DlssNrMaskBlend => Some("min"),
+            Target::DlssNrPasses => Some("1x"),
+            Target::DlssNrBlend => Some("direct"),
+            Target::DlssNrDepth => Some("engine"),
+            Target::DlssNrMvec => Some("engine"),
+            Target::DlssNrSplit => Some("off"),
         }
     }
 
@@ -85,7 +114,21 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::ScreenEffect(_) => false,
+            | Target::ScreenEffect(_)
+            | Target::DlssNr
+            | Target::DlssNrPreset
+            | Target::DlssNrStyle
+            | Target::DlssNrIntensity
+            | Target::DlssNrLocalTone
+            | Target::DlssNrLocalStructure
+            | Target::DlssNrAutoMask
+            | Target::DlssNrSkinStructure
+            | Target::DlssNrMaskBlend
+            | Target::DlssNrPasses
+            | Target::DlssNrBlend
+            | Target::DlssNrDepth
+            | Target::DlssNrMvec
+            | Target::DlssNrSplit => false,
         }
     }
 }
@@ -393,6 +436,162 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the title's shaders are translated with it once, at start"),
         env: Some("LARP_DARK_EDGES"),
+    },
+    Setting {
+        key: "dlss_nr",
+        page: Page::Picture,
+        label: "DLSS 5 Neural Rendering",
+        about: "Runs DLSS 5 Neural Rendering (NGX Feature 18) post-tonemap before HUD and Frame Generation. F11 toggles live; Ctrl+F11 toggles 50% split compare.",
+        target: Target::DlssNr,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_DLSS_NR"),
+    },
+    Setting {
+        key: "dlss_nr_preset",
+        page: Page::Picture,
+        label: "DLSS 5 preset",
+        about: "Neural network preset: B is fast (~3 ms), A is main (~5 ms). Rebuilds after 250 ms settle.",
+        target: Target::DlssNrPreset,
+        choices: &[c("B (fast)", 2.0), c("A (main)", 1.0), c("auto", 0.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_PRESET"),
+    },
+    Setting {
+        key: "dlss_nr_style",
+        page: Page::Picture,
+        label: "DLSS 5 style",
+        about: "Appearance model: standard (0), natural (1), or cinematic (2). Live.",
+        target: Target::DlssNrStyle,
+        choices: &[c("standard", 0.0), c("natural", 1.0), c("cinematic", 2.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_STYLE"),
+    },
+    Setting {
+        key: "dlss_nr_intensity",
+        page: Page::Picture,
+        label: "DLSS 5 intensity",
+        about: "Overall neural rendering strength (0.0 to 2.0; 1.0 is trained full strength).",
+        target: Target::DlssNrIntensity,
+        choices: &[
+            c("0.0", 0.0), c("0.2", 0.2), c("0.4", 0.4), c("0.5", 0.5), c("0.6", 0.6),
+            c("0.7", 0.7), c("0.8", 0.8), c("0.9", 0.9), c("1.0", 1.0),
+            c("1.25", 1.25), c("1.5", 1.5), c("2.0", 2.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_INTENSITY"),
+    },
+    Setting {
+        key: "dlss_nr_local_tone",
+        page: Page::Picture,
+        label: "DLSS 5 local tone",
+        about: "Local tone mapping strength (0.0 to 2.0; default 0.5, 1.0 = full punchy local contrast).",
+        target: Target::DlssNrLocalTone,
+        choices: &[
+            c("0.0", 0.0), c("0.2", 0.2), c("0.3", 0.3), c("0.5", 0.5),
+            c("0.7", 0.7), c("0.8", 0.8), c("1.0", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2.0", 2.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_LOCAL_TONE"),
+    },
+    Setting {
+        key: "dlss_nr_local_structure",
+        page: Page::Picture,
+        label: "DLSS 5 local structure",
+        about: "High-frequency surface detail synthesis strength (0.0 to 2.0; default 0.8, 1.0 = full detail).",
+        target: Target::DlssNrLocalStructure,
+        choices: &[
+            c("0.0", 0.0), c("0.2", 0.2), c("0.4", 0.4), c("0.6", 0.6),
+            c("0.7", 0.7), c("0.8", 0.8), c("1.0", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2.0", 2.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_LOCAL_STRUCTURE"),
+    },
+    Setting {
+        key: "dlss_nr_auto_mask",
+        page: Page::Picture,
+        label: "DLSS 5 character mask",
+        about: "Enables NVIDIA's built-in character/skin auto-mask to prevent over-sharpening faces.",
+        target: Target::DlssNrAutoMask,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_AUTO_MASK"),
+    },
+    Setting {
+        key: "dlss_nr_skin_structure",
+        page: Page::Picture,
+        label: "DLSS 5 skin structure",
+        about: "Skin detail strength when character mask is on (follow = match local structure; default 0.5).",
+        target: Target::DlssNrSkinStructure,
+        choices: &[
+            c("follow", -1.0), c("0.0", 0.0), c("0.2", 0.2), c("0.3", 0.3),
+            c("0.4", 0.4), c("0.5", 0.5), c("0.6", 0.6), c("0.8", 0.8), c("1.0", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_SKIN_STRUCTURE"),
+    },
+    Setting {
+        key: "dlss_nr_mask_blend",
+        page: Page::Picture,
+        label: "DLSS 5 mask blend",
+        about: "How the auto mask blends with any control mask: min, none, mean, or max.",
+        target: Target::DlssNrMaskBlend,
+        choices: &[c("min", 2.0), c("none", 0.0), c("mean", 1.0), c("max", 3.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_MASK_BLEND"),
+    },
+    Setting {
+        key: "dlss_nr_passes",
+        page: Page::Picture,
+        label: "DLSS 5 passes",
+        about: "Sequential DLSS 5 passes per real frame (1x recommended; 2x doubles GPU cost).",
+        target: Target::DlssNrPasses,
+        choices: &[c("1x", 1.0), c("2x", 2.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_PASSES"),
+    },
+    Setting {
+        key: "dlss_nr_blend",
+        page: Page::Picture,
+        label: "DLSS 5 resolve blend",
+        about: "How DLSS 5 output is composed back: direct, mix, or ratio.",
+        target: Target::DlssNrBlend,
+        choices: &[c("direct", 0.0), c("mix", 1.0), c("ratio", 2.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_BLEND"),
+    },
+    Setting {
+        key: "dlss_nr_depth",
+        page: Page::Picture,
+        label: "DLSS 5 depth guide",
+        about: "Depth buffer fed to DLSS 5: engine, inverted, normal, or off.",
+        target: Target::DlssNrDepth,
+        choices: &[c("engine", 0.0), c("inverted", 1.0), c("normal", 2.0), c("off", 3.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_DEPTH"),
+    },
+    Setting {
+        key: "dlss_nr_mvec",
+        page: Page::Picture,
+        label: "DLSS 5 motion vectors",
+        about: "Motion vectors fed to DLSS 5: engine, invert, invert_x, invert_y, zero, or off.",
+        target: Target::DlssNrMvec,
+        choices: &[
+            c("engine", 0.0), c("invert", 1.0), c("invert_x", 2.0),
+            c("invert_y", 3.0), c("zero", 4.0), c("off", 5.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_MVEC"),
+    },
+    Setting {
+        key: "dlss_nr_split",
+        page: Page::Picture,
+        label: "DLSS 5 split compare",
+        about: "Live side-by-side A/B comparator (left = original, right = DLSS 5). Ctrl+F11 toggles 50% live.",
+        target: Target::DlssNrSplit,
+        choices: &[c("off", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75)],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_SPLIT"),
     },
     Setting {
         key: "scaling_mode",

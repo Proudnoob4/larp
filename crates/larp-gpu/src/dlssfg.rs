@@ -455,28 +455,42 @@ pub(crate) struct Dispatched {
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
 /// a list holds a share until the list has run.
-struct InputCopies {
-    depth: ID3D12Resource,
-    vectors: ID3D12Resource,
+pub(crate) struct InputCopies {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
     made_for: [(u64, u32, i32); 2],
 }
 
 /// A frame's inputs, from its dispatch to its present.
-struct Inputs {
-    copies: Arc<InputCopies>,
-    render: [u32; 2],
+pub(crate) struct Inputs {
+    pub(crate) copies: Arc<InputCopies>,
+    pub(crate) render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
-    vectors_size: [u32; 2],
-    vectors_scale: [f32; 2],
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
     jitter: [f32; 2],
-    reset: bool,
+    pub(crate) reset: bool,
     planes: [f32; 2],
     fov: f32,
-    depth_inverted: bool,
+    pub(crate) depth_inverted: bool,
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+}
+
+/// Takes the most recently submitted upscaler inputs for standalone DLSS 5
+/// when frame generation is off.
+pub(crate) fn take_submitted_inputs() -> Option<Inputs> {
+    held(&SUBMITTED).take()
+}
+
+/// Result of [`present`]: either frame generation presented the frame itself
+/// (FSR), or the caller should present it (`PassThrough`, optionally carrying
+/// a DLSS 5 enhanced pre-HUD texture already evaluated for Streamline).
+pub(crate) enum PresentOutcome {
+    Handled,
+    PassThrough(Option<(ID3D12Resource, Box<dyn std::any::Any + Send>)>),
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
@@ -529,7 +543,7 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) 
 }
 
 /// A texture of ours like `desc`, in `state`.
-fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
@@ -587,7 +601,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 {
+    if generated_each() == 0 && !crate::dlssnr::active() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1289,7 +1303,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
-) -> bool {
+) -> PresentOutcome {
     let target = wanted();
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
@@ -1300,7 +1314,9 @@ pub(crate) fn present(
                 switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
             }
         }
-        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
+        return PresentOutcome::PassThrough(streamline_frame(
+            host, swap_chain, shown, over, size, window, format, plain, target.1,
+        ));
     }
     // FSR, shown by the layer; Streamline's goes off first.
     if SL_EACH.load(Relaxed) != 0 {
@@ -1308,16 +1324,18 @@ pub(crate) fn present(
     }
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
-        return false;
+        return PresentOutcome::PassThrough(None);
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
-        return false;
+        return PresentOutcome::PassThrough(None);
     }
     let generator = target.0;
-    let Some(p) = presenting.as_mut() else { return false };
+    let Some(p) = presenting.as_mut() else {
+        return PresentOutcome::PassThrough(None);
+    };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
@@ -1339,7 +1357,7 @@ pub(crate) fn present(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
-        false
+        PresentOutcome::PassThrough(None)
     };
     if plain {
         return aside(p, &STEPPED_ASIDE);
@@ -1500,7 +1518,7 @@ pub(crate) fn present(
         p.anew = true;
         p.earlier = None;
         p.show(host, Shown::Kept);
-        return true;
+        return PresentOutcome::Handled;
     }
     p.failures = 0;
     p.anew = false;
@@ -1517,7 +1535,7 @@ pub(crate) fn present(
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
-    true
+    PresentOutcome::Handled
 }
 
 /// DLSS, through Streamline: the frames generated to each of the title's
@@ -1587,12 +1605,12 @@ fn streamline_frame(
     format: DXGI_FORMAT,
     plain: bool,
     count: u32,
-) -> bool {
+) -> Option<(ID3D12Resource, Box<dyn std::any::Any + Send>)> {
     let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
     if count != SL_EACH.load(Relaxed) {
         if count == 0 {
             streamline_off();
-            return false;
+            return None;
         }
         SL_EACH.store(count, Relaxed);
         GENERATED_EACH.store(count, Relaxed);
@@ -1605,17 +1623,17 @@ fn streamline_frame(
         );
     }
     if count == 0 {
-        return false;
+        return None;
     }
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let inputs = held(&SUBMITTED).take();
     let frame = crate::reflex::presenting_frame();
     let mut earlier = held(&SL_EARLIER);
-    let off = |earlier: &mut Option<View>, counter: &AtomicU64| {
+    let off = |earlier: &mut Option<View>, counter: &AtomicU64| -> Option<(ID3D12Resource, Box<dyn std::any::Any + Send>)> {
         counter.fetch_add(1, Relaxed);
         *earlier = None;
         crate::streamline::dlssg(false, count);
-        false
+        None
     };
     if plain {
         return off(&mut earlier, &STEPPED_ASIDE);
@@ -1709,28 +1727,64 @@ fn streamline_frame(
     };
     let stretch = size != window;
     let mut tagged = false;
+    let mut nr_out: Option<(ID3D12Resource, Box<dyn std::any::Any + Send>)> = None;
     let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
         // layout holds a copy's read or bracketed to where one does; our
         // picture and input copies in their states of rest, left in them.
         unsafe {
+            let nr_wanted = crate::dlssnr::active();
+            let reads = if !stretch && !nr_wanted {
+                crate::barriers::ACCESS_COPY_SOURCE
+            } else {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            };
+            let (read, unread) = crate::barriers::bracket(shown, reads);
+            crate::barriers::record_textures(list, &read);
+            let mut nr_bare: Option<ID3D12Resource> = None;
+            if nr_wanted {
+                let guides = crate::dlssnr::Guides {
+                    depth: &inputs.copies.depth,
+                    vectors: &inputs.copies.vectors,
+                    render: inputs.render,
+                    vectors_size: inputs.vectors_size,
+                    vectors_scale: inputs.vectors_scale,
+                    depth_inverted: inputs.depth_inverted,
+                    reset,
+                };
+                if let Some(applied) =
+                    crate::dlssnr::apply(host, list, size, format, &shown.texture, None, Some(&guides))
+                {
+                    nr_bare = Some(applied.bare.clone());
+                    nr_out = Some((
+                        applied.bare,
+                        Box::new((applied.keep_alive, inputs.copies.clone())),
+                    ));
+                }
+            }
             if let Some(kept) = &hudless {
                 if stretch {
-                    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
-                    crate::barriers::record_textures(list, &read);
                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
+                    let src = nr_bare.as_ref().unwrap_or(&shown.texture);
+                    crate::planes::record(host, list, kept, window, format, src, format, false);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
-                    crate::barriers::record_textures(list, &unread);
+                } else if let Some(ref bare) = nr_bare {
+                    list.ResourceBarrier(&[
+                        transition(bare, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    list.CopyResource(kept, bare);
+                    list.ResourceBarrier(&[
+                        transition(bare, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST),
+                    ]);
                 } else {
-                    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-                    crate::barriers::record_textures(list, &read);
                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                     list.CopyResource(kept, &shown.texture);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
-                    crate::barriers::record_textures(list, &unread);
                 }
             }
+            crate::barriers::record_textures(list, &unread);
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         tagged = crate::streamline::tag(
@@ -1824,7 +1878,7 @@ fn streamline_frame(
             );
         }
     }
-    false
+    nr_out
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours

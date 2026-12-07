@@ -330,16 +330,28 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// The performance panel's key, F9 (`larp_gpu::overlay::perf`), and F11 /
+/// Ctrl+F11 for DLSS 5 Neural Rendering live toggle / split-screen compare.
+/// The title is not given these keys.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
+    const F11: u8 = 0x7A;
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let held = keys.iter().any(|k| k.virtual_key == F9);
     if HELD.swap(held, Ordering::Relaxed) != held && held {
         larp_gpu::overlay::perf::toggle();
     }
-    keys.retain(|k| k.virtual_key != F9);
+    static HELD_F11: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held_f11 = keys.iter().any(|k| k.virtual_key == F11);
+    if HELD_F11.swap(held_f11, Ordering::Relaxed) != held_f11 && held_f11 {
+        let ctrl = keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3));
+        if ctrl {
+            larp_gpu::dlssnr::cycle_split();
+        } else {
+            larp_gpu::dlssnr::toggle();
+        }
+    }
+    keys.retain(|k| k.virtual_key != F9 && k.virtual_key != F11);
     keys
 }
 
