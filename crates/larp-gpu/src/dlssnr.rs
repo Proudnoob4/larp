@@ -50,6 +50,15 @@ static TRIPPED: AtomicBool = AtomicBool::new(false);
 
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+/// One-shot reset requested externally (e.g. when Streamline DLSS-G recovers
+/// from startup `presented_each=1` or bounces).
+static EXTERNAL_RESET: AtomicBool = AtomicBool::new(false);
+
+/// Requests a 1-frame temporal history reset (`DLSSNR.Reset = 1`) on the next
+/// DLSS 5 evaluation.
+pub(crate) fn request_reset() {
+    EXTERNAL_RESET.store(true, Ordering::Relaxed);
+}
 
 /// Called once at startup after `crate::dlss::prepare()`. Never downloads any
 /// binary, never calls `LoadLibraryExW`, and allocates no GPU resources until
@@ -354,6 +363,7 @@ struct Session {
     last_eval_epoch: u64,
     last_had_guides: bool,
     last_eval_at: Option<Instant>,
+    feature_frames: u64,
     last_log: Instant,
     failures: u32,
 }
@@ -574,6 +584,7 @@ pub(crate) fn apply(
         last_eval_epoch: eval_epoch,
         last_had_guides: false,
         last_eval_at: None,
+        feature_frames: 0,
         last_log: Instant::now(),
         failures: 0,
     });
@@ -641,6 +652,7 @@ pub(crate) fn apply(
                 // Creation commands must execute on the GPU before the first EvaluateFeature(18);
                 // skip evaluate on this 1 creation frame and evaluate starting on the next frame.
                 session.last_eval_epoch = eval_epoch.wrapping_sub(1);
+                session.feature_frames = 0;
                 return None;
             }
             Err(why) => {
@@ -658,16 +670,26 @@ pub(crate) fn apply(
 
     let out_slot = session.next_out % 2;
     session.next_out = session.next_out.wrapping_add(1);
+    session.feature_frames = session.feature_frames.saturating_add(1);
     let now = Instant::now();
     let had_guides = guides.is_some();
     let stalled = session
         .last_eval_at
         .is_none_or(|t| now.saturating_duration_since(t) > std::time::Duration::from_millis(100));
+    let external = EXTERNAL_RESET.swap(false, Ordering::Relaxed);
+    // Once gameplay has settled after initial load / feature creation (~30 frames),
+    // pulse one clean reset automatically (same effect as Alt-Tabbing after load).
+    let post_load_settle = session.feature_frames == 30;
     let reset = force_reset
+        || external
+        || post_load_settle
         || session.last_eval_epoch != eval_epoch
         || had_guides != session.last_had_guides
         || stalled
         || guides.is_some_and(|g| g.reset);
+    if post_load_settle {
+        tracing::info!("dlssnr: post-startup settle reset pulsed (frame 30)");
+    }
     session.last_eval_epoch = eval_epoch;
     session.last_had_guides = had_guides;
     session.last_eval_at = Some(now);

@@ -1665,6 +1665,7 @@ fn streamline_frame(
     static SL_SIZES: Mutex<Option<[[u32; 2]; 3]>> = Mutex::new(None);
     static SL_LAST_NR: AtomicBool = AtomicBool::new(false);
     static SL_LAST_PRESENT: Mutex<Option<Instant>> = Mutex::new(None);
+    static SL_FORCE_RESET: AtomicBool = AtomicBool::new(false);
     let sizes = [inputs.render, inputs.vectors_size, window];
     let resized = held(&SL_SIZES).replace(sizes) != Some(sizes);
     let nr_now = crate::dlssnr::active();
@@ -1673,7 +1674,8 @@ fn streamline_frame(
     let gap = held(&SL_LAST_PRESENT)
         .replace(now)
         .is_some_and(|t| now.saturating_duration_since(t) > std::time::Duration::from_millis(100));
-    let reset = inputs.reset || earlier.is_none() || resized || nr_toggled || gap;
+    let forced = SL_FORCE_RESET.swap(false, Relaxed);
+    let reset = inputs.reset || earlier.is_none() || resized || nr_toggled || gap || forced;
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
     if sl_title_camera() {
@@ -1853,24 +1855,42 @@ fn streamline_frame(
         }
         static STUCK: AtomicU32 = AtomicU32::new(0);
         static TRIES: AtomicU32 = AtomicU32::new(0);
-        const SL_STUCK_AFTER: u32 = 90;
+        static WAS_GENERATING: AtomicBool = AtomicBool::new(false);
+        static LAST_NR_OUT: AtomicBool = AtomicBool::new(false);
+        const SL_STUCK_AFTER: u32 = 20;
         const SL_STUCK_TRIES: u32 = 3;
+        // If DLSS 5 just switched between pass-through (e.g. feature-create frame)
+        // and producing an evaluated frame, reset Streamline on the next frame.
+        let nr_applied = nr_out.is_some();
+        if LAST_NR_OUT.swap(nr_applied, Relaxed) != nr_applied {
+            SL_FORCE_RESET.store(true, Relaxed);
+        }
         if presented >= 2 {
+            if !WAS_GENERATING.swap(true, Relaxed) {
+                // Just transitioned 1x -> 2x+: pulse a clean reset on both DLSS 5 and Streamline.
+                crate::dlssnr::request_reset();
+                SL_FORCE_RESET.store(true, Relaxed);
+            }
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
-        } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
-            let stuck = STUCK.fetch_add(1, Relaxed) + 1;
-            if stuck >= SL_STUCK_AFTER {
-                STUCK.store(0, Relaxed);
-                let tries = TRIES.fetch_add(1, Relaxed) + 1;
-                crate::streamline::dlssg(false, count);
-                tracing::warn!(
-                    presents = SL_STUCK_AFTER,
-                    tries,
-                    status = format_args!("{status:#x}"),
-                    "DLSS frame generation: showed one frame a present that long; switched off to be \
-                     switched on again"
-                );
+        } else {
+            WAS_GENERATING.store(false, Relaxed);
+            if TRIES.load(Relaxed) < SL_STUCK_TRIES {
+                let stuck = STUCK.fetch_add(1, Relaxed) + 1;
+                if stuck >= SL_STUCK_AFTER {
+                    STUCK.store(0, Relaxed);
+                    let tries = TRIES.fetch_add(1, Relaxed) + 1;
+                    crate::streamline::dlssg(false, count);
+                    crate::dlssnr::request_reset();
+                    SL_FORCE_RESET.store(true, Relaxed);
+                    tracing::warn!(
+                        presents = SL_STUCK_AFTER,
+                        tries,
+                        status = format_args!("{status:#x}"),
+                        "DLSS frame generation: showed one frame a present that long; switched off to be \
+                         switched on again"
+                    );
+                }
             }
         }
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
