@@ -298,6 +298,7 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    super::gameinput::shutdown();
     // The end-of-run summary lines (TerminateProcess runs no exit functions).
     let _ = std::panic::catch_unwind(crate::hookguard::exit_summary);
     // Compiled host pipelines kept for the next run.
