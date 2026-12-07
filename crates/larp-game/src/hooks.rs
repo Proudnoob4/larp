@@ -1188,6 +1188,8 @@ pub struct Hooks {
     /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
     /// `lod_scale`).
     pub lod_scale: Option<LodScale>,
+    /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
+    pub aim_vignette: Option<AimVignette>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1637,6 +1639,14 @@ const HOOKS: &[Hooks] = &[Hooks {
     // +0x5c7c855) and the metres global it is made into. The latter is
     // never clobbered: the hold does not write it.
     lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
+    aim_vignette: Some(AimVignette {
+        guards: [
+            // cmp byte [rip+7700FF6h], 1; jne +27h: SPOTMETER_aiming's block.
+            (0x49_6aaf, &[0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27]),
+            // test al, 40h; sete cl; or cl, bl; test cl, 1; jne +43h: SPOTMETER_fast's block.
+            (0x49_6b47, &[0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43]),
+        ],
+    }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -1877,6 +1887,19 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
 }];
+
+/// The darker vignette when aiming or moving fast (larpcity/larp#591).
+#[derive(Debug, Clone, Copy)]
+pub struct AimVignette {
+    pub guards: [(usize, &'static [u8]); 2],
+}
+
+impl AimVignette {
+    pub const fn jumps(&self) -> [usize; 2] {
+        let [(aim, a), (fast, f)] = self.guards;
+        [aim + a.len() - 2, fast + f.len() - 2]
+    }
+}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {

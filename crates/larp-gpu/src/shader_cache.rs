@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -119,18 +119,114 @@ fn translation(
     interp_report_start();
     vignette_report_start();
     f16_report_start();
-    match CACHE.get() {
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
+    let out = match CACHE.get() {
         Some(cache) => cached(
             cache,
             id,
             build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
+            &postfx_key(larp_shader::emit::rules_for(container), strips),
             container,
             translate,
         ),
         None => translate(container),
+    };
+    if strips.any() {
+        stripped(container, id, strips, &out);
+    }
+    out
+}
+
+/// Whether each screen effect is kept, as the settings asked (`larpcity/larp#591`).
+static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
+static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+static ASKED: OnceLock<Strips> = OnceLock::new();
+
+pub fn ask_depth_of_field(kept: bool) {
+    ask(&KEEP_DEPTH_OF_FIELD, kept, "depth_of_field", |s| s.dof);
+}
+
+pub fn ask_vignette(kept: bool) {
+    ask(&KEEP_VIGNETTE, kept, "vignette", |s| s.vignette);
+}
+
+pub fn ask_dark_edges(kept: bool) {
+    ask(&KEEP_DARK_EDGES, kept, "dark_edges", |s| s.gradient);
+}
+
+fn ask(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
+    keep.store(kept, Ordering::Relaxed);
+    if let Some(&asked) = ASKED.get()
+        && left_out(asked) == kept
+    {
+        tracing::warn!(
+            row,
+            kept,
+            "screen effects: asked after the first translation, it takes effect at the next start"
+        );
+    }
+}
+
+fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool) -> Strips {
+    Strips { vignette: !vignette, gradient: !dark_edges, dof: !depth_of_field }
+}
+
+fn postfx_asked() -> Strips {
+    *ASKED.get_or_init(|| {
+        let asked = strips_of(
+            KEEP_DEPTH_OF_FIELD.load(Ordering::Relaxed),
+            KEEP_VIGNETTE.load(Ordering::Relaxed),
+            KEEP_DARK_EDGES.load(Ordering::Relaxed),
+        );
+        if asked.any() {
+            tracing::info!(
+                depth_of_field = !asked.dof,
+                vignette = !asked.vignette,
+                dark_edges = !asked.gradient,
+                "screen effects left out (F10 depth_of_field / vignette / dark_edges, \
+                 LARP_DEPTH_OF_FIELD / LARP_VIGNETTE / LARP_DARK_EDGES = 0): the programs they \
+                 change are translated without them"
+            );
+        }
+        asked
+    })
+}
+
+pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
+    let asked = postfx_asked();
+    if !asked.any() {
+        return Strips::default();
+    }
+    larp_shader::emit::postfx_strips_for(container, asked)
+}
+
+fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
+    if !strips.any() {
+        return rules;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&rules);
+    hasher.update(b"postfx strips");
+    hasher.update(&[u8::from(strips.vignette), u8::from(strips.gradient), u8::from(strips.dof)]);
+    *hasher.finalize().as_bytes()
+}
+
+fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<HostShader, String>) {
+    let hash = blake3::hash(container).to_hex();
+    let hash = &hash[..16];
+    match out {
+        Err(e) => tracing::warn!(
+            hash,
+            entry = id,
+            ?strips,
+            error = %e,
+            "screen effects left out: the program does not translate without them"
+        ),
+        Ok(_) => tracing::debug!(hash, entry = id, ?strips, "screen effects left out of this program"),
     }
 }
 
@@ -562,4 +658,39 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
     })
+}
+
+#[cfg(test)]
+mod postfx_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_stripped_program_gets_a_key_of_its_own() {
+        let none = Strips::default();
+        assert_eq!(postfx_key([7; 32], none), [7; 32]);
+        assert_eq!(postfx_key([0; 32], none), [0; 32]);
+        let keys = [
+            postfx_key([7; 32], Strips { vignette: true, ..none }),
+            postfx_key([7; 32], Strips { gradient: true, ..none }),
+            postfx_key([7; 32], Strips { dof: true, ..none }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true }),
+        ];
+        for (n, key) in keys.iter().enumerate() {
+            assert_ne!(*key, [7; 32]);
+            assert!(keys[n + 1..].iter().all(|other| other != key));
+        }
+        assert_ne!(postfx_key([8; 32], Strips { vignette: true, ..none }), keys[0]);
+    }
+
+    #[test]
+    fn each_effect_left_out_is_its_own_strip() {
+        let none = Strips::default();
+        assert_eq!(strips_of(true, true, true), none);
+        assert!(!strips_of(true, true, true).any());
+        assert_eq!(strips_of(false, true, true), Strips { dof: true, ..none });
+        assert_eq!(strips_of(true, false, true), Strips { vignette: true, ..none });
+        assert_eq!(strips_of(true, true, false), Strips { gradient: true, ..none });
+        assert_eq!(strips_of(false, false, false), Strips { vignette: true, gradient: true, dof: true });
+    }
 }
