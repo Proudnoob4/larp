@@ -1173,55 +1173,7 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
 
 /// The tables larp ships with.
 fn load_bcpack_tables() -> Result<Tables, String> {
-    let tables = Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))?;
-    bcpack_fix_report_start(&tables);
-    Ok(tables)
-}
-
-/// `LARP_BCPACK_FIX` (report or 1): the mode and the BC7 dictionary entries
-/// the two readings give differently, once; then every 20 s that decoded
-/// BC7 blocks, how many built their indices on a dictionary entry and on
-/// one of those that differ (blocks served from the decoded store are not
-/// decoded, so not counted). Off: nothing.
-fn bcpack_fix_report_start(tables: &Tables) {
-    let mode = bcpack::bc7_fix();
-    if mode == bcpack::Bc7Fix::Off {
-        return;
-    }
-    let name = if mode == bcpack::Bc7Fix::Live { "1" } else { "report" };
-    let (differ, all) = tables.bc7_entries_differing();
-    tracing::info!(
-        "BCPack BC7 fix (LARP_BCPACK_FIX={name}): dictionary indices read {}; {differ} of {all} BC7 dictionary entries \
-         read differently by the two readings; a line every 20 s that decoded BC7 blocks",
-        if mode == bcpack::Bc7Fix::Live { "the console's way (32 words)" } else { "as before (31 words, one pixel early)" },
-    );
-    let spawned = std::thread::Builder::new().name("larp-bcpack-report".into()).spawn(move || {
-        let mut total = [0u64; 3];
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(20));
-            let n = bcpack::bc7_fix_counts();
-            if n[0] == 0 {
-                continue;
-            }
-            for (t, v) in total.iter_mut().zip(n) {
-                *t += v;
-            }
-            tracing::info!(
-                "BCPack BC7 fix (LARP_BCPACK_FIX={name}): last 20 s BC7 blocks decoded {}, indices on a dictionary entry {}, \
-                 on one the readings differ in {} ({}); since start {} / {} / {}",
-                n[0],
-                n[1],
-                n[2],
-                if mode == bcpack::Bc7Fix::Live { "decoded the console's way" } else { "would change with =1" },
-                total[0],
-                total[1],
-                total[2],
-            );
-        }
-    });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "BCPack BC7 fix: the report thread was not started");
-    }
+    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
 /// A compressed request's source: borrowed from memory, or read from the

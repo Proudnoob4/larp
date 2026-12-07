@@ -170,6 +170,9 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    // The driving camera's auto-centre (`LARP_VEHICLE_AUTO_CENTER`) and seat read for `DriveAuto` / `FlyAuto`.
+    // SAFETY: the image is mapped at its base and no title thread runs yet.
+    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());

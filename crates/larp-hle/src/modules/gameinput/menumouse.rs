@@ -363,3 +363,18 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
     }
     pad
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_starts_past_threshold_and_steps_from_last() {
+        let mut h = Held::default();
+        h.press((100, 100), [0.1, 0.1]);
+        assert_eq!(h.moved((102, 101), [0.2, 0.2]), None);
+        assert_eq!(h.moved((105, 100), [0.3, 0.3]), Some(((5, 0), [0.1, 0.1])));
+        assert!(h.dragged);
+        assert_eq!(h.moved((107, 103), [0.4, 0.4]), Some(((2, 3), [0.3, 0.3])));
+    }
+}

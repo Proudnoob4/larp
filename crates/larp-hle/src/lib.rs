@@ -11,6 +11,18 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+/// Checks a C-ABI struct's size and field offsets against the title's layout.
+#[cfg(test)]
+#[macro_export]
+macro_rules! assert_layout {
+    ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {{
+        assert_eq!(::core::mem::size_of::<$t>(), $size, "size of {}", stringify!($t));
+        $(
+            assert_eq!(::core::mem::offset_of!($t, $field), $offset, "{}.{}", stringify!($t), stringify!($field));
+        )*
+    }};
+}
+
 pub mod benchfly;
 pub mod graphnodes;
 mod host;
@@ -28,6 +40,7 @@ pub mod recset;
 pub mod runtime;
 pub mod settings;
 pub mod stallfeed;
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

@@ -1545,6 +1545,8 @@ fn create() -> windows::core::Result<Host> {
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
         crate::mfg::set_device_adapter(device.GetAdapterLuid());
+        // Before anything else has a static sampler (larpcity/larp#1858).
+        crate::pipeline::samplers::prime(&device);
         // Before any swap chain is made.
         crate::streamline::init(&device);
         #[cfg(feature = "aftermath")]

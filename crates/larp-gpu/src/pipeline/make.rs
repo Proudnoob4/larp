@@ -168,8 +168,10 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         // A graphics pipeline draws asked for in earlier runs is made from
-        // its blob and kept (`LARP_KEEP_DRAWN=1`, [`keep`]).
-        let kept_for_list = !self.computes() && keep::kept_at_warm(&self.key);
+        // its blob and kept (`LARP_KEEP_DRAWN=1`, [`keep`]). A quad mask
+        // variant (`self.base.is_some()`) is also kept once made so dithered
+        // clouds and fades do not flicker drawn whole (larpcity/larp#1640).
+        let kept_for_list = !self.computes() && (keep::kept_at_warm(&self.key) || self.base.is_some());
         // Handed to the urgent threads in play (`LARP_FIRST_DRAW=verify`,
         // [`first`]): kept as a listed one is.
         let held = kept_for_list || self.wanted.load(Ordering::Relaxed);
