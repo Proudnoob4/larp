@@ -229,11 +229,20 @@ extern "system" fn create_queue(
     )
 }
 
+fn staging_override() -> Option<u64> {
+    std::env::var("LARP_DSTORAGE_STAGING_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| (16..=1024).contains(&mb))
+        .map(|mb| mb << 20)
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    tracing::debug!(size, "dstorage: staging buffer size");
+    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size);
+        scheduler.lock().staging = effective;
     }
     S_OK
 }
@@ -419,7 +428,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: STAGING,
+                    staging: staging_override().unwrap_or(STAGING),
                     starved: false,
                     clock: [0; 3],
                     now: 0,
