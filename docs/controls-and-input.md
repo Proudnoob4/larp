@@ -133,7 +133,25 @@ $env:SDL_GAMECONTROLLERCONFIG = "0500b7e67e0500000920000000006803,Nintendo Switc
 
 ---
 
-## 4. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
+## 4. Recording and replaying pad input (unattended tests)
+
+`LARP_INPUT_RECORD` writes every change of a pad's reading to a file, with
+the milliseconds since the first poll. `LARP_INPUT_REPLAY` gives the title
+those readings at those times instead of the pads'. This is for test runs
+nobody sits at: record a route once, replay it after a change, and compare
+the result.
+
+```powershell
+$env:LARP_INPUT_RECORD = "tests\drive.tape"   # record
+$env:LARP_INPUT_REPLAY = "tests\drive.tape"   # replay
+```
+
+A line is `ms slot -` (no pad) or `ms slot buttons lt rt lx ly rx ry`, all in
+hex (the floats' bits). In a replayed file a line `wait` holds the readings
+until the file `<file>.go` exists; the times after it count from that moment.
+Pads only: mouse and keyboard are not recorded.
+
+## 5. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
 
 Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 

@@ -109,3 +109,18 @@ The 10:46 run (60 fps cap, diagnostics off) gives the baseline:
    `IDLE_US`, and making the buffers whole instead of reserved.
 3. **60 fps and above:** find where the other ~26 ms of a 33 ms frame goes: the title's threads,
    larp's HLE, or waits. Use Tracy (feature `tracy`) or an ETW sampling trace.
+
+## 2026-12-08: upstream v1.2.5 merge
+
+- `main` now includes upstream `6e1c82a` (v1.2.5) as an ancestor. The fork had
+  been 750 commits behind; most of the fork's 15 commits (DRED, title watchdog,
+  stack dumps, Agility, byte views, shader-replace guard) are now upstream.
+- Kept fork-only: `LARP_INPUT_RECORD` / `LARP_INPUT_REPLAY`, DRED
+  auto-breadcrumbs and page-fault data on by default (unless
+  `LARP_D3D12_DRED=0`/`off`), and these notes.
+- The merge took upstream's newer implementation for the shared features.
+  `cargo check -p larp --release` and `cargo test -p larp --release` pass
+  (75 unit + 3 shader-source tests).
+- Next: run the merged build on the 4080, confirm the 60 fps / stability
+  results, then re-measure the GIMZZY shader set against the new base. See
+  [docs/gimzzy-v7-build-notes.md](docs/gimzzy-v7-build-notes.md).

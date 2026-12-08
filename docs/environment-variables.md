@@ -42,6 +42,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_HAPTICS_GAIN_DB` | float dB | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
+| `LARP_INPUT_RECORD` | `<file>` | unset | Records every change of a pad's reading to `<file>` with the milliseconds since the first poll. Pads only; mouse and keyboard are not recorded. For unattended test runs. |
+| `LARP_INPUT_REPLAY` | `<file>` | unset | Gives the title the recorded readings at those times instead of the pads'. A `wait` line holds the readings until `<file>.go` exists; times after it count from that moment. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
