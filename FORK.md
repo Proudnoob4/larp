@@ -5,13 +5,26 @@ with no crashes, as a Series X, with no frame generation**.
 
 ## Where things are
 
-- Source: this repository, `C:\Tools\larp`. `c36bd4a` is larp exactly as received (src.zip); our
-  commits sit on top of it.
-- Play package: `C:\Tools\larp-dev`. `bin\larp.exe` is `target\release\larp.exe` built from `8a1ced9`.
-  Settings are in `options.ini`, and logs in `logs\` (`play.log` is the newest run).
-- The user starts the game with `C:\Games\Grand Theft Auto 6\GTAVI.exe`. `GTAVI.cfg` names
-  `victory=C:\Tools\larp-dev\bin\gta6-larp.exe`, which starts `bin\launch.ps1`, which starts `larp.exe`.
-- NVIDIA profile kit: `C:\Tools\larp-dev\nvidia` (`check.cmd`, `apply.cmd`, `cnf.nip`).
+- Source: this repository. Working checkout: `J:\Temp\opencode\larp_extras_test`
+  (remotes: `fork` = Proudnoob4/larp, `upstream` = larpcity/larp, `origin` = the local
+  bundle `C:\Games\Grand Theft Auto 6\larp\tools-src\larp-v7-extras-sas.bundle`). Fork
+  updates are made in a worktree (e.g. `J:\Temp\opencode\larp_fork_update`) and pushed
+  to `fork/main`. `c36bd4a` is larp exactly as received (src.zip); our commits sit on
+  top of it.
+- Play package: `C:\Games\Grand Theft Auto 6\larp`. `bin\larp.exe` is the praised
+  GIMZZY V4 build (`larp.v7-mega-dlss5-kbm-gimzzy404.exe` lineage, SHA-256
+  `1E6F31FD8EE374B0C8206481B9963F1528D3365B8552B6C2810520EF1D7629A2`, 20,993,024 B);
+  the named rollback exes (`bin\larp.v7-mega-dlss5-kbm-*.exe`) sit beside it. Settings
+  are in `options.ini`, logs in `logs\`. Package staging:
+  `J:\Temp\opencode\larp-v7-build\LarpV7`; shipped package and 60 s video:
+  `J:\Temp\opencode\dist\LarpV7-GIMZZY404.zip` and
+  `LarpV7-GIMZZY404-gameplay-60s.mp4`.
+- The user starts the game with `C:\Games\Grand Theft Auto 6\GTAVI.exe`. `GTAVI.cfg`
+  names `victory=C:\Games\Grand Theft Auto 6\larp\gta6-larp.exe`, which starts
+  `bin\launch.ps1`, which starts `larp.exe`.
+- NVIDIA profile kit: gone with `C:\Tools\larp-dev` (measured 2026-12-08).
+  `larp.exe nv-profile --mb 2048` from an Administrator shell replaces `check.cmd` /
+  `apply.cmd`; the setting was read back for every `larp.exe` path on 2026-12-05.
 
 ## The PC
 
