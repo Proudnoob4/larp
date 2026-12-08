@@ -48,6 +48,9 @@ pub(crate) struct Pending {
     /// priority a thread that waits for it raises ([`boost_maker`]).
     maker: AtomicU32,
     made: Made,
+    /// Threads inside [`Pending::make`] now (a worker's or a title
+    /// thread's, [`claim`]): [`release_idle`] leaves it alone meanwhile.
+    in_make: AtomicU32,
     /// The second ([`TICK`]) a draw last asked for it; whether
     /// it was released as idle since ([`release_idle`]) and not made again.
     used: AtomicU32,
@@ -102,6 +105,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: Made::new(),
+            in_make: AtomicU32::new(0),
             used: AtomicU32::new(0),
             released: AtomicBool::new(false),
             key,
@@ -125,6 +129,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: Made::new(),
+            in_make: AtomicU32::new(0),
             used: AtomicU32::new(0),
             released: AtomicBool::new(false),
             key: quad_key(&base.key),
@@ -151,7 +156,10 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
-        if self.made.get().is_some() {
+        // Counted inside, however it ends: [`release_idle`] leaves it alone
+        // meanwhile.
+        let _inside = InMake::new(&self.in_make);
+        if self.made.is_set() {
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
@@ -346,66 +354,86 @@ impl Pending {
 /// 116 MB with 497 more pipelines), all kept: released when idle, that room
 /// stays at what the pipelines of the last minutes take.
 ///
-/// What [`Made::get`] lends stays valid for [`GRACE_S`] seconds after
-/// [`Made::take_made`] (it lies in [`GRAVE`] meanwhile): a reference lives
-/// for one draw's recording, and a command list keeps the pipeline object
-/// itself until the card has run it (`HostList::keep`).
-pub(crate) struct Made(std::sync::atomic::AtomicPtr<Option<HostPipeline>>);
+/// Counts a thread inside [`Pending::make`] for as long as it lives.
+struct InMake<'a>(&'a AtomicU32);
+
+impl<'a> InMake<'a> {
+    fn new(count: &'a AtomicU32) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        InMake(count)
+    }
+}
+
+impl Drop for InMake<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// What [`Made::get`] lends is an `Arc`: a released pipeline is freed when
+/// the last draw holding it lets it go, and a command list keeps the D3D12
+/// objects themselves until the card has run it (`HostList::keep`).
+pub(crate) struct Made(std::sync::RwLock<Slot>);
+
+enum Slot {
+    /// Not made (yet, or again after a release).
+    Empty,
+    /// Could not be made: kept as the answer, never released.
+    Failed,
+    Made(Arc<HostPipeline>),
+}
 
 impl Made {
     const fn new() -> Self {
-        Made(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+        Made(std::sync::RwLock::new(Slot::Empty))
     }
 
-    /// As `OnceLock::get`.
-    pub(crate) fn get(&self) -> Option<&Option<HostPipeline>> {
-        let at = self.0.load(Ordering::Acquire);
-        // SAFETY: non-null, a box `set` leaked; freed only by `Drop` or
-        // `GRACE_S` after `take_made` (see the type).
-        unsafe { at.as_ref() }
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Slot> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Slot> {
+        self.0.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether it holds an answer, made or failed (`OnceLock::get().is_some()`).
+    pub(crate) fn is_set(&self) -> bool {
+        !matches!(*self.read(), Slot::Empty)
+    }
+
+    /// As `OnceLock::get`: `None` while not made, `Some(None)` if it could
+    /// not be made.
+    pub(crate) fn get(&self) -> Option<Option<Arc<HostPipeline>>> {
+        match &*self.read() {
+            Slot::Empty => None,
+            Slot::Failed => Some(None),
+            Slot::Made(p) => Some(Some(p.clone())),
+        }
     }
 
     /// As `OnceLock::set`: the first value stays.
     pub(crate) fn set(&self, value: Option<HostPipeline>) -> Result<(), Option<HostPipeline>> {
-        let boxed = Box::into_raw(Box::new(value));
-        match self.0.compare_exchange(std::ptr::null_mut(), boxed, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => Ok(()),
-            // SAFETY: `boxed` was not stored; it is ours alone.
-            Err(_) => Err(*unsafe { Box::from_raw(boxed) }),
+        let mut slot = self.write();
+        if !matches!(*slot, Slot::Empty) {
+            return Err(value);
         }
+        *slot = value.map_or(Slot::Failed, |p| Slot::Made(Arc::new(p)));
+        Ok(())
     }
 
     /// Empties it if it holds a made pipeline (not one that could not be
-    /// made): the box, for [`GRAVE`].
-    fn take_made(&self) -> Option<Box<Option<HostPipeline>>> {
-        let at = self.0.load(Ordering::Acquire);
-        // SAFETY: as in `get`.
-        if !unsafe { at.as_ref() }.is_some_and(Option::is_some) {
+    /// made).
+    fn take_made(&self) -> Option<Arc<HostPipeline>> {
+        let mut slot = self.write();
+        if !matches!(*slot, Slot::Made(_)) {
             return None;
         }
-        self.0.compare_exchange(at, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire).ok()?;
-        // SAFETY: taken out of the slot just now: no other owner.
-        Some(unsafe { Box::from_raw(at) })
-    }
-}
-
-impl Drop for Made {
-    fn drop(&mut self) {
-        let at = *self.0.get_mut();
-        if !at.is_null() {
-            // SAFETY: the slot's own box; the slot is going away.
-            drop(unsafe { Box::from_raw(at) });
+        match std::mem::replace(&mut *slot, Slot::Empty) {
+            Slot::Made(p) => Some(p),
+            _ => None,
         }
     }
 }
-
-/// Released pipelines, kept [`GRACE_S`] seconds before they are freed (by
-/// the second they were released in).
-struct Buried(#[allow(dead_code)] Box<Option<HostPipeline>>);
-// SAFETY: D3D12 objects are free-threaded (as for `Pending`).
-unsafe impl Send for Buried {}
-static GRAVE: Mutex<VecDeque<(u32, Buried)>> = Mutex::new(VecDeque::new());
-const GRACE_S: u32 = 30;
 
 /// Seconds since [`release_idle`]'s thread started; graphics pipelines a
 /// draw has asked for (watched); released as idle, and made again since.
@@ -427,11 +455,10 @@ fn idle_after() -> u32 {
     })
 }
 
-/// Starts, once, the thread that every second frees the
-/// released pipelines past their grace and every 10 s releases the graphics
-/// pipelines no draw asked for in [`idle_after`] seconds (at most 300 at a
-/// time): the next draw with one makes it again from its blob, in
-/// milliseconds, and waits for it in full (`dropped_once`). Off the
+/// Starts, once, the thread that counts the seconds and every 10 s releases
+/// the graphics pipelines no draw asked for in [`idle_after`] seconds (at
+/// most 300 at a time): the next draw with one makes it again from its blob,
+/// in milliseconds, and waits for it in full (`dropped_once`). Off the
 /// presentation thread: a release is the driver's work.
 pub(crate) fn release_idle() {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -444,13 +471,6 @@ pub(crate) fn release_idle() {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 let now = TICK.fetch_add(1, Ordering::Relaxed) + 1;
-                // Freed outside the grave's lock.
-                let freed: Vec<(u32, Buried)> = {
-                    let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
-                    let n = grave.iter().take_while(|(at, _)| now.wrapping_sub(*at) >= GRACE_S).count();
-                    grave.drain(..n).collect()
-                };
-                drop(freed);
                 if now % 10 != 0 {
                     continue;
                 }
@@ -459,24 +479,37 @@ pub(crate) fn release_idle() {
                     asked.retain(|w| w.strong_count() > 0);
                     asked.iter().filter_map(std::sync::Weak::upgrade).collect()
                 };
-                let mut released = 0u64;
+                // Dropped after the queue's lock: the last owner frees the
+                // D3D12 objects (the driver's work).
+                let mut taken: Vec<Arc<HostPipeline>> = Vec::new();
                 for p in watched {
-                    if released >= 300 {
+                    if taken.len() >= 300 {
                         break;
                     }
                     if now.saturating_sub(p.used.load(Ordering::Relaxed)) < idle || p.lasting() {
                         continue;
                     }
-                    // Under the queue's lock, where an ask queues ([`start`]).
+                    // Under the queue's lock, where an ask queues ([`start`])
+                    // and a worker or a title thread takes it to make
+                    // ([`Queue::pop`], [`claim`]): one inside `make` is left
+                    // alone, so `NOT_QUEUED` never lets a second maker start
+                    // while the first one runs.
                     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    if p.in_make.load(Ordering::Acquire) != 0 || p.maker.load(Ordering::SeqCst) != 0 {
+                        continue;
+                    }
                     if let Some(made) = p.made.take_made() {
                         p.released.store(true, Ordering::Relaxed);
                         p.dropped_once.store(true, Ordering::Relaxed);
                         p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-                        GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((now, Buried(made)));
-                        released += 1;
+                        // No longer kept for draws (`make` counts it again
+                        // when it is made again).
+                        KEPT_FOR_DRAWS.fetch_sub(1, Ordering::Relaxed);
+                        taken.push(made);
                     }
                 }
+                let released = taken.len() as u64;
+                drop(taken);
                 let total = RELEASED_IDLE.fetch_add(released, Ordering::Relaxed) + released;
                 if released > 0 {
                     tracing::info!(
@@ -791,7 +824,7 @@ pub(crate) fn waiting() -> u64 {
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -813,7 +846,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.used.load(Ordering::Relaxed) != tick {
         p.used.store(tick, Ordering::Relaxed);
     }
-    if p.made.get().is_none() {
+    if !p.made.is_set() {
         start(p, REQUESTED);
         match budgeted_wait(
             p.lasting(),
@@ -849,7 +882,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    p.made.get()?
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2714,6 +2747,25 @@ mod tests {
         assert!(matches!(slot.get(), Some(None)), "a failed make stays");
         // As `OnceLock::set`: the first value stays, the second comes back.
         assert!(matches!(slot.set(None), Err(None)));
+        assert!(slot.is_set());
+    }
+
+    #[test]
+    fn in_make_counts_every_thread_inside_and_clears_however_it_ends() {
+        let count = AtomicU32::new(0);
+        {
+            let _a = InMake::new(&count);
+            let _b = InMake::new(&count);
+            assert_eq!(count.load(Ordering::Acquire), 2, "a release waits while anyone is inside");
+        }
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        // An early return or a panic inside `make` still clears it.
+        let caught = std::panic::catch_unwind(|| {
+            let _inside = InMake::new(&count);
+            panic!("make failed");
+        });
+        assert!(caught.is_err());
+        assert_eq!(count.load(Ordering::Acquire), 0);
     }
 
     #[test]
