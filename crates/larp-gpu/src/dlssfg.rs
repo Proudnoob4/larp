@@ -1882,7 +1882,8 @@ fn streamline_frame(
         }
         if presented >= 2 {
             if !WAS_GENERATING.swap(true, Relaxed) {
-                // Just transitioned 1x -> 2x+: pulse a clean reset on both DLSS 5 and Streamline.
+                // Just transitioned 1x -> 2x+: pulse a clean reset on the upscaler, DLSS 5 and Streamline.
+                crate::dlss::request_reset();
                 crate::dlssnr::request_reset();
                 SL_FORCE_RESET.store(true, Relaxed);
             }
@@ -1896,6 +1897,7 @@ fn streamline_frame(
                     STUCK.store(0, Relaxed);
                     let tries = TRIES.fetch_add(1, Relaxed) + 1;
                     crate::streamline::dlssg(false, count);
+                    crate::dlss::request_reset();
                     crate::dlssnr::request_reset();
                     SL_FORCE_RESET.store(true, Relaxed);
                     tracing::warn!(

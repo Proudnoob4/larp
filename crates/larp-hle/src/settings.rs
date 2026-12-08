@@ -213,7 +213,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::ScreenEffect(_) | Target::DlssNr | Target::DlssNrAutoMask => match text.trim().to_ascii_lowercase().as_str() {
+        Target::ScreenEffect(_) | Target::DlssNr | Target::DlssNrAutoMask | Target::Speckle => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -302,6 +302,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::DlssNrDepth => larp_gpu::dlssnr::ask_depth_mode(value.unwrap_or(0.0) as u32),
         Target::DlssNrMvec => larp_gpu::dlssnr::ask_mvec_mode(value.unwrap_or(0.0) as u32),
         Target::DlssNrSplit => larp_gpu::dlssnr::ask_compare_split(value.unwrap_or(0.0)),
+        Target::Speckle => larp_gpu::planes::ask_speckle(value.is_some_and(|v| v >= 0.5)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -330,7 +331,7 @@ fn ours_status(target: Target) -> String {
         | Target::DlssNrDepth
         | Target::DlssNrMvec
         | Target::DlssNrSplit => larp_gpu::dlssnr::status(),
-        Target::ScreenEffect(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::ScreenEffect(_) | Target::Speckle | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -736,7 +737,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DlssNrBlend
             | Target::DlssNrDepth
             | Target::DlssNrMvec
-            | Target::DlssNrSplit => None,
+            | Target::DlssNrSplit
+            | Target::Speckle => None,
         }
     }
 }
@@ -777,7 +779,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DlssNrBlend
             | Target::DlssNrDepth
             | Target::DlssNrMvec
-            | Target::DlssNrSplit => {}
+            | Target::DlssNrSplit
+            | Target::Speckle => {}
         }
     }
 }

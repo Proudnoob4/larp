@@ -64,6 +64,8 @@ pub enum Target {
     DlssNrDepth,
     DlssNrMvec,
     DlssNrSplit,
+    /// The speckle filter on the first plane at present (`larp_gpu::planes`): 0 off, 1 on.
+    Speckle,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -99,6 +101,7 @@ impl Target {
             Target::DlssNrDepth => Some("engine"),
             Target::DlssNrMvec => Some("engine"),
             Target::DlssNrSplit => Some("off"),
+            Target::Speckle => Some("off"),
         }
     }
 
@@ -128,7 +131,8 @@ impl Target {
             | Target::DlssNrBlend
             | Target::DlssNrDepth
             | Target::DlssNrMvec
-            | Target::DlssNrSplit => false,
+            | Target::DlssNrSplit
+            | Target::Speckle => false,
         }
     }
 }
@@ -436,6 +440,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the title's shaders are translated with it once, at start"),
         env: Some("LARP_DARK_EDGES"),
+    },
+    Setting {
+        key: "speckle_filter",
+        page: Page::Picture,
+        label: "Speckle filter",
+        about: "Cleans lone white or black dots (in dark rooms, reflections, glass) by comparing each pixel with those around it, when the picture is presented. Costs a little GPU and can remove or soften fine bright detail (GIMZZY's larp V4).",
+        target: Target::Speckle,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_SPECKLE_FILTER"),
     },
     Setting {
         key: "dlss_nr",

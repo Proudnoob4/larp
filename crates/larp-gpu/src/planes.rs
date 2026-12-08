@@ -21,7 +21,7 @@
 //! same picture, and the order under an HDR output mode, where `frame_end`
 //! gives the interface first (the layer reports no such mode).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -31,6 +31,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
+cbuffer Params : register(b0) {
+    uint flags;
+};
 struct Corner {
     float4 at : SV_Position;
     float2 uv : TEXCOORD0;
@@ -42,7 +45,40 @@ Corner corner(uint i : SV_VertexID) {
     return c;
 }
 float4 texel(Corner c) : SV_Target {
-    return plane.Sample(stretch, c.uv);
+    float4 col = plane.Sample(stretch, c.uv);
+    // flags & 4: speckle filter (GIMZZY's larp V4), never on a blended plane: lone bright or
+    // dark pixels, against the 8 around them, and specks two or three pixels wide, against
+    // the ring two pixels out.
+    if ((flags & 4u) != 0u) {
+        uint w, h;
+        plane.GetDimensions(w, h);
+        float2 px = 1.0 / float2(max(w, 1u), max(h, 1u));
+        float3 luma = float3(0.299, 0.587, 0.114);
+        float3 mx = 0, mn = 1e9, sum = 0;
+        [unroll] for (int i = 0; i < 9; i++) {
+            if (i == 4) continue;
+            float3 t = plane.SampleLevel(stretch, c.uv + float2(i % 3 - 1, i / 3 - 1) * px, 0).rgb;
+            mx = max(mx, t);
+            mn = min(mn, t);
+            sum += t;
+        }
+        float lc = dot(col.rgb, luma);
+        float ln = dot(mn, luma);
+        if (lc > dot(mx, luma) * 1.8 + 0.12) col.rgb = mx;
+        else if (lc < ln * 0.35 && ln > 0.08) col.rgb = sum / 8.0;
+        else {
+            float3 rmx = 0, rsum = 0;
+            [unroll] for (int j = 0; j < 25; j++) {
+                int dx = j % 5 - 2, dy = j / 5 - 2;
+                if (max(abs(dx), abs(dy)) != 2) continue;
+                float3 t = plane.SampleLevel(stretch, c.uv + float2(dx, dy) * px, 0).rgb;
+                rmx = max(rmx, t);
+                rsum += t;
+            }
+            if (lc > dot(rmx, luma) * 1.6 + 0.10) col.rgb = rsum / 16.0;
+        }
+    }
+    return col;
 }
 // A plane larger than the target: each target pixel is the average of the
 // plane's texels under its footprint, each weighted by how much of it is
@@ -73,6 +109,22 @@ float4 area(Corner c) : SV_Target {
     return sum / max(total, 1e-6);
 }
 "#;
+
+/// The speckle filter (`speckle_filter`, `LARP_SPECKLE_FILTER`; F10, live).
+static SPECKLE: AtomicBool = AtomicBool::new(false);
+
+/// Turns the speckle filter (lone bright or dark pixels cleaned) on or off.
+pub fn ask_speckle(on: bool) {
+    if SPECKLE.swap(on, Ordering::Relaxed) != on {
+        tracing::info!(on, "present: speckle filter");
+    }
+}
+
+/// Whether the first plane goes through the speckle filter, so it must be
+/// drawn, not copied (`crate::host`).
+pub(crate) fn speckle_active() -> bool {
+    SPECKLE.load(Ordering::Relaxed)
+}
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
@@ -119,13 +171,23 @@ impl Pass {
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
         };
-        let param = D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
-        };
+            // `flags` (b0): the speckle filter's bit.
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 1 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+        ];
         let sampler = D3D12_STATIC_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -139,8 +201,8 @@ impl Pass {
             ..Default::default()
         };
         let desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: 1,
-            pParameters: &param,
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
             NumStaticSamplers: 1,
             pStaticSamplers: &sampler,
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
@@ -282,6 +344,7 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
+        list.SetGraphicsRoot32BitConstant(1, if !blend && speckle_active() { 4 } else { 0 }, 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,

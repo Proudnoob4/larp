@@ -854,6 +854,26 @@ struct History {
     next_dispatch: AtomicU64,
 }
 
+/// One-shot history reset asked from outside the dispatch: DLSS 5's settle and
+/// toggles and frame generation's 1x -> 2x and stuck recoveries
+/// ([`request_reset`]), so Super Resolution / Ray Reconstruction start again
+/// with them.
+static EXTERNAL_RESET: AtomicBool = AtomicBool::new(false);
+
+/// Asks the next evaluation to start its history again (`Reset = 1`).
+pub(crate) fn request_reset() {
+    EXTERNAL_RESET.store(true, Relaxed);
+}
+
+/// Whether more than 100 ms passed since the last evaluation (Alt-Tab, a load
+/// or a stall): the history no longer matches the picture.
+fn evaluation_gap() -> bool {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
+    last.is_some_and(|t| now.saturating_duration_since(t) > std::time::Duration::from_millis(100))
+}
+
 impl History {
     /// Under the NGX lock, with the evaluation.
     fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
@@ -1590,7 +1610,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
-            let reset = feature.history.needs_reset(dispatch, reset);
+            let gap = evaluation_gap();
+            let external = EXTERNAL_RESET.swap(false, Relaxed);
+            let reset = feature.history.needs_reset(dispatch, reset) || gap || external;
             if let (Some(outputs), Some((_, camera))) = (&guides, &rr_inputs) {
                 map.set_resource(c"DLSS.Input.DiffuseAlbedo", outputs.albedo.as_raw());
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", outputs.specular.as_raw());

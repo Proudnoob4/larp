@@ -149,7 +149,7 @@ mod texlevels;
 mod texture;
 mod titleviews;
 pub mod titlewatch;
-mod planes;
+pub mod planes;
 mod stall;
 pub mod stallstacks;
 pub mod streamed;

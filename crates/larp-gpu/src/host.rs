@@ -13286,8 +13286,8 @@ impl Host {
         let mode = present_size();
         let (width, height) = if mode == PresentSize::Output { own } else { largest };
         // The first plane is copied where it has the picture's size, and
-        // drawn stretched where it has not.
-        let whole = own == (width, height);
+        // drawn stretched where it has not (or through the speckle filter).
+        let whole = own == (width, height) && !crate::planes::speckle_active();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {

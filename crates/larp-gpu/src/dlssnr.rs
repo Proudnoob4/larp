@@ -688,6 +688,8 @@ pub(crate) fn apply(
         || stalled
         || guides.is_some_and(|g| g.reset);
     if post_load_settle {
+        // The upscaler (Super Resolution / Ray Reconstruction) starts its history again with it.
+        crate::dlss::request_reset();
         tracing::info!("dlssnr: post-startup settle reset pulsed (frame 30)");
     }
     session.last_eval_epoch = eval_epoch;
