@@ -20,6 +20,12 @@ developer or publisher.
   contributors (GPL-3.0) is the source of the mouse and keyboard support:
   the bindings, the 1:1 look hook and the map and menu hooks were ported
   from its v2026.12.04.01 release.
+- **GIMZZY** authored the V4 modifications this build descends from: audio,
+  1440p, water and shadow fixes, Streamline frame generation, MFG Unlocker
+  loading and switch, the fullscreen setting, the window title, keyboard
+  layout and drive mode (2026-12-05). Their source ships as the
+  GimzzyLarpV4-Src.zip release; their modifications are GPL-3.0-or-later
+  with an added section 7(b) attribution term.
 
 ## Building
 
