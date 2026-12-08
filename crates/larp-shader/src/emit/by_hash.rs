@@ -419,6 +419,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
+    pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -436,6 +438,9 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT.
+        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+            .then_some((4, 480)),
     }
 }
 
@@ -451,6 +456,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            uint_buffer: None,
         }) };
 }
 
@@ -486,6 +492,14 @@ pub(super) fn current_lowering() -> Lowering {
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
+/// Clean-up passes held to these bits for these programs (`by_hash/opt_passes.rs`).
+const OPT_PASSES: &[(u64, u32)] = include!("by_hash/opt_passes.rs");
+
+/// The clean-up passes [`OPT_PASSES`] holds the program with hash `h` to, if any.
+pub(super) fn opt_passes_of(h: u64) -> Option<u32> {
+    OPT_PASSES.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
     stripped_gone_of(hash(c))
@@ -493,6 +507,30 @@ pub(super) fn stripped_gone(c: &Container) -> bool {
 
 fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
+}
+
+/// The tiled shadow programs of [`STRIPPED_GONE`] that the stall guard's cautious test (a
+/// region that reads lanes and has a loop) kept from their exact form: each fell to local
+/// waves, every half-wave with its own wave-wide values, and drew flat dark 32 px tiles into the
+/// lit image when the camera moved. Every loop in the regions it kept ends on a scalar count
+/// whatever the lanes hold: four passes (s33 from 4 to 12 by 4), a cascade's records (at most
+/// (511 + 31) / 32 = 16, from `s_bfe_u32` of a 9-bit field) and the set bits of a 32-bit mask
+/// (at most 32, one taken out each pass). Their stall guard keeps only its first test.
+const COUNTED_LOOPS: [u64; 9] = [
+    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
+    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
+    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC
+    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC
+    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
+    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC
+    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
+    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
+    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
+];
+
+/// Whether the program in `c` is one of [`COUNTED_LOOPS`].
+pub(super) fn counted_loops(c: &Container) -> bool {
+    COUNTED_LOOPS.contains(&hash(c))
 }
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
@@ -573,8 +611,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
-            l;
+        let Lowering {
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+        } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
@@ -588,6 +627,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if let Some((user_data, dword)) = uint_buffer {
+            f.u64(8);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -598,8 +642,20 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(6);
         any = true;
     }
+    // [`OPT_PASSES`] (tag 8)
+    if let Some(passes) = opt_passes_of(h) {
+        f.u64(8);
+        f.u32(passes);
+        any = true;
+    }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // [`OPT_PASSES`] (tag 9)
+    if let Some(passes) = opt_passes_of(h) {
+        f.u64(9);
+        f.u32(passes);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -681,9 +737,11 @@ mod no_vignette_tests {
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
+    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
+    /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 13] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -696,6 +754,7 @@ mod no_vignette_tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("OPT_PASSES", OPT_PASSES.iter().map(|e| e.0).collect()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -705,6 +764,32 @@ mod no_vignette_tests {
                 .map(|h| format!("{h:016x}"))
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tiled_shadow_tests {
+    use super::stripped_gone_of;
+
+    /// The nine tiled shadow programs (gamingwithhomie/larp#432). They keep the whole stall
+    /// guard: leaving its cautious half out for them hung an RTX 4080 (Xid 109).
+    const SHADOWS: [u64; 9] = [
+        0xd7db57731ada919b,
+        0xb4b0427232707598,
+        0xabd7a22106898c66,
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];
+
+    #[test]
+    fn every_shadow_program_is_stripped_gone() {
+        for h in SHADOWS {
+            assert!(stripped_gone_of(h), "{h:#018x}");
         }
     }
 }

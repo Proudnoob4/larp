@@ -1,3 +1,4 @@
+// GIMZZY - modified build, 2026-12-05
 // The entries of `by_hash::CODE`: data only, read by the code there (which says what
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
@@ -807,6 +808,64 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xBE83_0380, // 760 s_mov_b32 s3, 0 (v_readfirstlane_b32 s3, v5)
             0x7E0A_0305, // 764 v_mov_b32 v5, v5 (v_mbcnt_hi_u32_b32 v5, exec_hi, v6)
             // 768 s_nop 0; 76c v_add_nc_u32 v5, s3, v5: the lane's own slot
+        ],
+    },
+    // TV_GenerateTiles (1aa247ed3653b616), the water's tile list: a wave64 program run as
+    // wave32 hands out list slots by electing one lane per wave (v_cmpx), adding the
+    // wave's popcount with one returning atomic and spreading the base with
+    // v_readfirstlane + v_mbcnt. Split across two host waves the slots overlap, which
+    // shows as black blocks in the water reflection. Here every lane adds 1 itself:
+    // v_cmpx -> s_nop, s_bcnt1 -> s_mov 1, v_mbcnt_lo -> v_mov 0, readfirstlane ->
+    // s_mov 0 and v_mbcnt_hi -> v_mov of the atomic's own result, so base + 0 is the
+    // lane's slot. Two sites: the tile list (offset 0) and the second list (0x20).
+    Code {
+        len: 2112,
+        fnv: 0x377a8d974fb8631f,
+        from: 0x6c8,
+        to: 0x704,
+        every_host: false,
+        words: &[
+            0xbf800000, // 6c8 s_nop (patched)
+            0xbf880005, // 6cc s_cbranch_execz
+            0xbe820381, // 6d0 s_mov_b32 (patched)
+            0x7e0a0202, // 6d4 v_mov_b32
+            0xbf800000, // 6d8 s_nop
+            0xe0c84000, // 6dc buffer_atomic_add
+            0x80090500, // 6e0 
+            0xbefe040c, // 6e4 s_mov_b64
+            0x7e0c0280, // 6e8 v_mov_b32 (patched)
+            0xbf800000, // 6ec s_nop (patched)
+            0xbf8c3f70, // 6f0 s_waitcnt
+            0xbe820380, // 6f4 s_mov_b32 (patched)
+            0x7e0a0305, // 6f8 v_mov_b32 (patched)
+            0xbf800000, // 6fc s_nop (patched)
+            0x4a0a0a02, // 700 v_add_nc_u32
+        ],
+    },
+    Code {
+        len: 2112,
+        fnv: 0x377a8d974fb8631f,
+        from: 0x72c,
+        to: 0x770,
+        every_host: false,
+        words: &[
+            0xbf800000, // 72c s_nop (patched)
+            0xbf880005, // 730 s_cbranch_execz
+            0xbe820381, // 734 s_mov_b32 (patched)
+            0x7e0a0202, // 738 v_mov_b32
+            0xbf800000, // 73c s_nop
+            0xe0c84020, // 740 buffer_atomic_add
+            0x80090500, // 744 
+            0xbefe040c, // 748 s_mov_b64
+            0xf420008e, // 74c s_buffer_load_dword
+            0xfa0000bc, // 750 
+            0x7e0c0280, // 754 v_mov_b32 (patched)
+            0xbf800000, // 758 s_nop (patched)
+            0xbf8c3f70, // 75c s_waitcnt
+            0xbe830380, // 760 s_mov_b32 (patched)
+            0x7e0a0305, // 764 v_mov_b32 (patched)
+            0xbf800000, // 768 s_nop (patched)
+            0x4a0a0a03, // 76c v_add_nc_u32
         ],
     },
 ]
